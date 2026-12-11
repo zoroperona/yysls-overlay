@@ -48,7 +48,13 @@ ICON_H = 63
 
 def resource_dir() -> Path:
     if getattr(sys, "frozen", False):
-        return Path(getattr(sys, "_MEIPASS"))
+        exe_dir = Path(sys.executable).resolve().parent
+        if (exe_dir / "skills.json").is_file() or (exe_dir / "yysls_export").is_dir():
+            return exe_dir
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return exe_dir
     return Path(__file__).resolve().parent
 
 
@@ -195,6 +201,114 @@ DEFAULT_CONFIG = {
 }
 
 
+SENSITIVE_PATH_KEYS = (
+    "custom_audio",
+    "dizi_custom_audio",
+    "identity_template",
+    "tracking_template",
+    "brightness_mask",
+)
+IMPORTABLE_EXTRA_KEYS = (
+    "loss_enabled",
+    "monitored_skills",
+    "dizi_cooldown_24_migrated",
+    "loss_duration_customized",
+    "dizi_cooldown_customized",
+)
+
+
+def sanitize_config_for_export(cfg: dict) -> dict:
+    """Strip machine-local paths before exporting shareable settings JSON."""
+    cleaned = dict(cfg)
+    for key in SENSITIVE_PATH_KEYS:
+        if key in cleaned:
+            cleaned[key] = ""
+    cleaned.pop("dizi_calibration", None)
+    cleaned.pop("skill_calibrations", None)
+    return cleaned
+
+
+def sanitize_config_for_debug(cfg: dict) -> dict:
+    """Mask local filesystem directories in diagnostic dumps while keeping filenames."""
+    cleaned = dict(cfg)
+    for key in SENSITIVE_PATH_KEYS:
+        raw = str(cleaned.get(key, "") or "").strip()
+        if raw:
+            cleaned[key] = f"<redacted>/{Path(raw).name}"
+    return cleaned
+
+
+def validate_imported_config(data) -> dict:
+    """Validate and whitelist user-imported JSON settings."""
+    if not isinstance(data, dict):
+        raise ValueError("配置文件顶层必须是 JSON 对象")
+    allowed = set(DEFAULT_CONFIG) | set(IMPORTABLE_EXTRA_KEYS)
+    cfg = dict(DEFAULT_CONFIG)
+    for key, value in data.items():
+        if key not in allowed or key in SENSITIVE_PATH_KEYS:
+            continue
+        cfg[key] = value
+
+    for specs in PARAM_TABS.values():
+        for key, _label, cast, lo, hi in specs:
+            if key not in cfg:
+                continue
+            raw = cfg[key]
+            if cast is bool:
+                cfg[key] = bool(raw)
+            else:
+                if isinstance(raw, bool):
+                    raise ValueError(f"{key} 类型无效")
+                val = cast(raw)
+                if isinstance(val, float) and not math.isfinite(val):
+                    raise ValueError(f"{key} 必须是有限数值")
+                if lo is not None and not (lo <= val <= hi):
+                    raise ValueError(f"{key} 超出范围 {lo}～{hi}")
+                cfg[key] = val
+
+    if cfg["refresh_low"] >= cfg["refresh_high"]:
+        raise ValueError("“刷新前至少暗到”必须低于“刷新后至少亮到”")
+    if cfg["track_r1"] > cfg["track_r2"] or cfg["track_r2"] > cfg["track_r3"]:
+        raise ValueError("三级搜索范围必须满足 一级 ≤ 二级 ≤ 三级")
+
+    dizi_cd = cfg.get("dizi_cooldown_seconds", 24)
+    if isinstance(dizi_cd, bool):
+        raise ValueError("dizi_cooldown_seconds 类型无效")
+    dizi_cd = float(dizi_cd)
+    if not math.isfinite(dizi_cd) or not (0 <= dizi_cd <= 3600):
+        raise ValueError("dizi_cooldown_seconds 超出范围 0～3600")
+    cfg["dizi_cooldown_seconds"] = dizi_cd
+
+    dizi_rep = cfg.get("dizi_repeat_interval", 25.0)
+    if isinstance(dizi_rep, bool):
+        raise ValueError("dizi_repeat_interval 类型无效")
+    dizi_rep = float(dizi_rep)
+    if not math.isfinite(dizi_rep) or not (2.0 <= dizi_rep <= 60.0):
+        raise ValueError("dizi_repeat_interval 超出范围 2～60")
+    cfg["dizi_repeat_interval"] = dizi_rep
+
+    if str(cfg.get("pause_hotkey", "NumLock")) not in HOTKEY_VK:
+        cfg["pause_hotkey"] = "NumLock"
+    if cfg.get("overlay_mode") not in ("text", "icon"):
+        cfg["overlay_mode"] = "text"
+    cfg["dizi_icon_timer"] = "cooldown"
+    for roi_key in ("loss_roi", "qishu_roi"):
+        roi = cfg.get(roi_key, [])
+        if roi in (None, []):
+            cfg[roi_key] = []
+        elif (isinstance(roi, (list, tuple)) and len(roi) == 4
+              and all(isinstance(v, int) and not isinstance(v, bool) for v in roi)):
+            cfg[roi_key] = list(roi)
+        else:
+            raise ValueError(f"{roi_key} 必须为空或 4 个整数坐标")
+    monitored = cfg.get("monitored_skills")
+    if monitored is not None:
+        if not isinstance(monitored, dict) or not all(isinstance(k, str) for k in monitored):
+            raise ValueError("monitored_skills 格式无效")
+        cfg["monitored_skills"] = {k: bool(v) for k, v in monitored.items()}
+    return cfg
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     try:
@@ -241,7 +355,8 @@ def percentile_normalize(gray: np.ndarray, low_pct: float, high_pct: float) -> n
 
 
 def image_to_template_binary(path: Path, threshold: int) -> np.ndarray:
-    im = Image.open(path).convert("RGBA").resize((ICON_W, ICON_H), Image.Resampling.NEAREST)
+    with Image.open(path) as raw:
+        im = raw.convert("RGBA").resize((ICON_W, ICON_H), Image.Resampling.NEAREST)
     rgba = np.asarray(im, dtype=np.uint8)
     rgb = rgba[..., :3].astype(np.float32)
     alpha = rgba[..., 3:4].astype(np.float32) / 255.0
@@ -611,6 +726,15 @@ class ScreenCapture:
                                       ctypes.windll.user32.GetSystemMetrics(77)) if sys.platform == "win32" else (0, 0)
         return shot
 
+    def close_thread_capture(self) -> None:
+        cap = getattr(self.local, "cap", None)
+        if cap is not None:
+            try:
+                cap.close()
+            except Exception:
+                pass
+            self.local.cap = None
+
 
 class LossTracker:
     def __init__(self, cfg: dict):
@@ -663,9 +787,10 @@ class LossTracker:
         self.tracking_points = estimate_template_points(tracking_bin, *args)
 
         mask_path = self._path("brightness_mask", "loss_brightness_mask.png")
-        mask_im = Image.open(mask_path).convert("RGBA").resize(
-            (ICON_W, ICON_H), Image.Resampling.NEAREST
-        )
+        with Image.open(mask_path) as raw_mask:
+            mask_im = raw_mask.convert("RGBA").resize(
+                (ICON_W, ICON_H), Image.Resampling.NEAREST
+            )
         rgba = np.asarray(mask_im, dtype=np.uint8)
         gray = (
             0.299 * rgba[..., 0].astype(np.float32)
@@ -1406,6 +1531,7 @@ class ParameterDialog(tk.Toplevel):
         ttk.Button(buttons, text="保存并应用", command=self.apply).pack(side="right", padx=8)
 
     def defaults(self):
+        self._reset_defaults = True
         for key, (var, cast, _, _) in self.vars.items():
             value = DEFAULT_CONFIG[key]
             var.set(value)
@@ -1430,6 +1556,10 @@ class ParameterDialog(tk.Toplevel):
             messagebox.showerror("参数错误", str(e), parent=self)
             return
 
+        if getattr(self, "_reset_defaults", False) and new_cfg.get("loss_duration") == DEFAULT_CONFIG["loss_duration"]:
+            new_cfg["loss_duration_customized"] = False
+        elif new_cfg.get("loss_duration") != self.app.cfg.get("loss_duration"):
+            new_cfg["loss_duration_customized"] = True
         self.app.apply_new_config(new_cfg)
         self.destroy()
 
@@ -1538,6 +1668,7 @@ class ReminderApp:
 
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
+        self._state_lock = threading.Lock()
         self.worker: Optional[threading.Thread] = None
 
         # 全局快捷键独立线程：不依赖 Tk 主线程，不抢焦点、不吞键。
@@ -1557,8 +1688,13 @@ class ReminderApp:
         self.overlay_timer = None
         self.overlay_kind = "text"
         self.icon_timer = None
-        self._icon_sources = [Image.open(ROOT / "yysls_export/debuff_shihunluopo.png").convert("RGBA"),
-                              Image.open(ROOT / "yysls_export/dizi.png").convert("RGBA")]
+        self._icon_sources = []
+        for _rel in ("yysls_export/debuff_shihunluopo.png", "yysls_export/dizi.png"):
+            _im = Image.open(ROOT / _rel)
+            try:
+                self._icon_sources.append(_im.convert("RGBA"))
+            finally:
+                _im.close()
         self._dizi_setup_shot: Optional[Image.Image] = None
 
         self._build_ui()
@@ -1877,12 +2013,13 @@ class ReminderApp:
         if not self.pause_event.is_set():
             # Pause all detection and all reminder delivery.
             self.pause_event.set()
-            self.catalog.engine.reset()
-            self.axis_start = None
-            self.axis_warned = False
-            self.birth_count = 0
-            self.birth_first_t = None
-            self.dizi_detector.reset_state()
+            with self._state_lock:
+                self.catalog.engine.reset()
+                self.axis_start = None
+                self.axis_warned = False
+                self.birth_count = 0
+                self.birth_first_t = None
+                self.dizi_detector.reset_state()
             self.vars["monitor"].set(f"已暂停｜{key} 继续")
             self.vars["dizi"].set("已暂停")
             self.vars["dizi_repeat"].set("-")
@@ -1896,17 +2033,18 @@ class ReminderApp:
         else:
             # Resume from a clean transient state so an out-of-combat pause
             # cannot leave a stale loss target / timer behind.
-            try:
-                self.tracker.reset()
-                self.refresh_detector.reset()
-                self.dizi_detector.reset_state()
-            except Exception:
-                pass
-            self.axis_start = None
-            self.axis_warned = False
-            self.birth_count = 0
-            self.birth_first_t = None
-            self.catalog.engine.reset()
+            with self._state_lock:
+                try:
+                    self.tracker.reset()
+                    self.refresh_detector.reset()
+                    self.dizi_detector.reset_state()
+                except Exception:
+                    pass
+                self.axis_start = None
+                self.axis_warned = False
+                self.birth_count = 0
+                self.birth_first_t = None
+                self.catalog.engine.reset()
             self.pause_event.clear()
             self.vars["monitor"].set("运行中")
             self.vars["identity"].set("正在全局搜索")
@@ -1966,6 +2104,8 @@ class ReminderApp:
             self.cfg["overlay_mode"] = "icon" if mode.get() == "图标" else "text"
             self.cfg["icon_numbers"] = numbers.get()
             self.cfg["overlay_allow_capture"] = allow_capture.get()
+            if duration != float(self.cfg.get("dizi_cooldown_seconds", 0)):
+                self.cfg["dizi_cooldown_customized"] = True
             self.cfg["dizi_cooldown_seconds"] = duration
             self.cfg["dizi_icon_timer"] = "cooldown"
             save_config(self.cfg)
@@ -2206,7 +2346,7 @@ class ReminderApp:
         )
         if path:
             Path(path).write_text(
-                json.dumps(self.cfg, ensure_ascii=False, indent=2),
+                json.dumps(sanitize_config_for_export(self.cfg), ensure_ascii=False, indent=2),
                 encoding="utf-8"
             )
 
@@ -2220,8 +2360,7 @@ class ReminderApp:
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
-            cfg = dict(DEFAULT_CONFIG)
-            cfg.update(data)
+            cfg = validate_imported_config(data)
             self.apply_new_config(cfg)
         except Exception as e:
             messagebox.showerror("导入失败", str(e), parent=self.root)
@@ -2593,106 +2732,112 @@ class ReminderApp:
         next_track = 0.0
         last_ui = 0.0
 
-        while not self.stop_event.is_set():
-            if self.pause_event.is_set():
-                time.sleep(0.05)
-                continue
-
-            now = time.monotonic()
-            crop = None
-            match = None
-            loss_attempted = False
-
-            try:
-                extra = self.catalog.engine.sample(self.capture, time.monotonic(), CaptureOccluded)
-                if extra is not None:
-                    self.messages.put({"type": "catalog_status", "results": extra})
-                if not self.cfg.get("loss_enabled", True):
-                    time.sleep(.01)
+        try:
+            while not self.stop_event.is_set():
+                if self.pause_event.is_set():
+                    time.sleep(0.05)
                     continue
-                if self.tracker.active:
-                    if now >= next_track:
-                        next_track = now + 1.0 / max(1.0, float(self.cfg["track_hz"]))
-                        loss_attempted = True
-                        crop, match = self.tracker.track(self.capture)
-                else:
-                    if now >= next_global:
-                        next_global = now + 1.0 / max(1.0, float(self.cfg["global_fps"]))
-                        loss_attempted = True
-                        crop, match = self.tracker.global_acquire(self.capture)
 
                 now = time.monotonic()
-                if loss_attempted and crop is None:
-                    self._loss_missing(now)
-                if crop is not None:
-                    bright = self.tracker.brightness_percent(crop)
-                    if bright is not None:
-                        refresh = self._observe_loss(bright, now)
+                crop = None
+                match = None
+                loss_attempted = False
 
-                        remaining = None
-                        if self.axis_start is not None:
-                            remaining = max(
-                                0.0,
-                                float(self.cfg["loss_duration"]) - (now - self.axis_start)
-                            )
-                            if (
-                                remaining <= float(self.cfg["warning_before"])
-                                and remaining > 0
-                                and not self.axis_warned
-                            ):
-                                self.axis_warned = True
-                                self.messages.put({
-                                    "type": "reminder",
-                                    "remaining": remaining,
-                                })
+                try:
+                    extra = self.catalog.engine.sample(self.capture, time.monotonic(), CaptureOccluded)
+                    if extra is not None:
+                        self.messages.put({"type": "catalog_status", "results": extra})
+                    if not self.cfg.get("loss_enabled", True):
+                        time.sleep(.01)
+                        continue
+                    with self._state_lock:
+                        if self.pause_event.is_set():
+                            continue
+                        if self.tracker.active:
+                            if now >= next_track:
+                                next_track = now + 1.0 / max(1.0, float(self.cfg["track_hz"]))
+                                loss_attempted = True
+                                crop, match = self.tracker.track(self.capture)
+                        else:
+                            if now >= next_global:
+                                next_global = now + 1.0 / max(1.0, float(self.cfg["global_fps"]))
+                                loss_attempted = True
+                                crop, match = self.tracker.global_acquire(self.capture)
 
-                        if now - last_ui >= 0.04:
+                        now = time.monotonic()
+                        if loss_attempted and crop is None:
+                            self._loss_missing(now)
+                        if crop is not None:
+                            bright = self.tracker.brightness_percent(crop)
+                            if bright is not None:
+                                refresh = self._observe_loss(bright, now)
+
+                                remaining = None
+                                if self.axis_start is not None:
+                                    remaining = max(
+                                        0.0,
+                                        float(self.cfg["loss_duration"]) - (now - self.axis_start)
+                                    )
+                                    if (
+                                        remaining <= float(self.cfg["warning_before"])
+                                        and remaining > 0
+                                        and not self.axis_warned
+                                    ):
+                                        self.axis_warned = True
+                                        self.messages.put({
+                                            "type": "reminder",
+                                            "remaining": remaining,
+                                        })
+
+                                if now - last_ui >= 0.04:
+                                    last_ui = now
+                                    self.messages.put({
+                                        "type": "status",
+                                        "active": self.tracker.active,
+                                        "tier": self.tracker.last_tier,
+                                        "brightness": bright,
+                                        "refresh_state": refresh["state"],
+                                        "smooth": refresh["smooth"],
+                                        "jump": refresh["jump"],
+                                        "remaining": remaining,
+                                        "match": self.tracker.last_match,
+                                        "track_ms": self.tracker.last_track_ms,
+                                        "reacq": self.tracker.reacquire_count,
+                                        "frames": self.tracker.frames_since_reacq,
+                                    })
+
+                        elif now - last_ui >= 0.12:
                             last_ui = now
                             self.messages.put({
                                 "type": "status",
                                 "active": self.tracker.active,
                                 "tier": self.tracker.last_tier,
-                                "brightness": bright,
-                                "refresh_state": refresh["state"],
-                                "smooth": refresh["smooth"],
-                                "jump": refresh["jump"],
-                                "remaining": remaining,
-                                "match": self.tracker.last_match,
+                                "brightness": None,
+                                "refresh_state": self.refresh_detector.state_text,
+                                "remaining": (
+                                    None if self.axis_start is None or not self.tracker.active
+                                    else max(
+                                        0.0,
+                                        float(self.cfg["loss_duration"]) - (now - self.axis_start)
+                                    )
+                                ),
+                                "match": match or self.tracker.last_match,
                                 "track_ms": self.tracker.last_track_ms,
                                 "reacq": self.tracker.reacquire_count,
                                 "frames": self.tracker.frames_since_reacq,
                             })
 
-                elif now - last_ui >= 0.12:
-                    last_ui = now
-                    self.messages.put({
-                        "type": "status",
-                        "active": self.tracker.active,
-                        "tier": self.tracker.last_tier,
-                        "brightness": None,
-                        "refresh_state": self.refresh_detector.state_text,
-                        "remaining": (
-                            None if self.axis_start is None or not self.tracker.active
-                            else max(
-                                0.0,
-                                float(self.cfg["loss_duration"]) - (now - self.axis_start)
-                            )
-                        ),
-                        "match": match or self.tracker.last_match,
-                        "track_ms": self.tracker.last_track_ms,
-                        "reacq": self.tracker.reacquire_count,
-                        "frames": self.tracker.frames_since_reacq,
-                    })
+                except CaptureOccluded as e:
+                    # No fake disappearance, cooldown transition or reminder from an occluded frame.
+                    self.messages.put({"type": "capture_blocked", "text": str(e)})
+                    time.sleep(0.05)
+                except Exception as e:
+                    self.messages.put({"type": "error", "text": str(e)})
+                    time.sleep(0.2)
 
-            except CaptureOccluded as e:
-                # No fake disappearance, cooldown transition or reminder from an occluded frame.
-                self.messages.put({"type": "capture_blocked", "text": str(e)})
-                time.sleep(0.05)
-            except Exception as e:
-                self.messages.put({"type": "error", "text": str(e)})
-                time.sleep(0.2)
-
-            time.sleep(0.003)
+                time.sleep(0.003)
+        finally:
+            self.capture.close_thread_capture()
 
     def poll_messages(self):
         try:
@@ -2803,7 +2948,7 @@ class ReminderApp:
             Image.fromarray(rgb).save(DEBUG_DIR / f"buff_roi_{stamp}.png")
             meta = {
                 "time": time.time(),
-                "config": self.cfg,
+                "config": sanitize_config_for_debug(self.cfg),
                 "loss_trace": list(self.loss_trace),
                 "status": {
                     k: (v if not isinstance(v, MatchResult) else vars(v))

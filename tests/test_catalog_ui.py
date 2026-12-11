@@ -29,6 +29,28 @@ class SharedRegionConfigTest(unittest.TestCase):
         cfg['monitored_skills'].update(qilong=False, qiandeng=False)
         ui.validate_start()
 
+    def test_apply_defaults_preserves_user_customized_durations(self):
+        from reminder_catalog_ui import CatalogUI
+        root = Path(__file__).resolve().parents[1]
+        cfg = {
+            'loss_roi': [0, 0, 200, 100],
+            'qishu_roi': [0, 200, 200, 300],
+            'loss_duration': 19.5,
+            'loss_duration_customized': True,
+            'dizi_cooldown_seconds': 30,
+            'dizi_cooldown_customized': True,
+        }
+        app = SimpleNamespace(cfg=cfg, _update_summary=Mock())
+        ui = CatalogUI(app, root, Mock(), Mock())
+        ui.validate_start()
+        self.assertEqual(cfg['loss_duration'], 19.5)
+        self.assertEqual(cfg['dizi_cooldown_seconds'], 30)
+        cfg['loss_duration_customized'] = False
+        cfg['dizi_cooldown_customized'] = False
+        ui.apply_defaults()
+        self.assertEqual(cfg['loss_duration'], 21)
+        self.assertEqual(cfg['dizi_cooldown_seconds'], 24)
+
 
 @unittest.skipUnless(sys.platform == 'win32', 'Native Tk smoke test runs on Windows CI')
 class CatalogUISmokeTest(unittest.TestCase):

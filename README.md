@@ -32,8 +32,18 @@
 
 ## Windows 安装与运行
 
+Release 同时提供两种压缩包（附 `SHA256SUMS.txt` 校验和）：
+
+### 方式一：免装 Python 版（推荐普通用户）
+
+1. 在 Release 页面下载 `yysls-overlay-win64-exe.zip`，解压到普通文件夹（不要在压缩包内直接双击运行）。
+2. 双击 `yysls-overlay.exe` 启动。配置文件 `skills.json` 与 `assets/` 保留在 exe 同级目录，仍可直接自定义技能与图标。
+3. **关于 Windows SmartScreen / 杀软提示**：本工具为个人非商用项目，未购买商业代码签名证书；且包含只读按键观察（`GetAsyncKeyState`）与本地截屏功能，首次运行可能触发 SmartScreen 蓝框（点「更多信息 → 仍要运行」）或被部分安全软件误报。可在 GitHub Actions 查看公开构建记录、核对 `SHA256SUMS.txt`，或改用下方纯源码方式运行。
+
+### 方式二：Python 源码运行版
+
 1. 安装 [Python 3.12（64 位）](https://www.python.org/downloads/windows/)，保留 Python Launcher、pip 与 Tcl/Tk 选项。
-2. 下载完整仓库（Code → Download ZIP），或者下载 Release 的 `yysls-overlay.zip`，解压到普通文件夹。不要只复制主 Python 文件。
+2. 下载完整仓库（Code → Download ZIP），或者下载 Release 的 `yysls-overlay-source.zip`（旧版为 `yysls-overlay.zip`），解压到普通文件夹。不要只复制主 Python 文件。
 3. 双击 `start-windows.bat`。首次运行创建 `.venv` 并联网安装依赖，以后直接启动。
 4. 打开主界面的「监控列表」，勾选需要的项目。默认保留原有失魂和笛子，新项目需自行勾选。
 5. 框选整个「Debuff 栏区」和整个「奇术区」，然后点击「开始监测」。只使用一种类别时，仅需设置该类别区域。
@@ -119,7 +129,7 @@ Buff 连续确认亮起后建立时间轴，相对亮度连续跃升后确认刷
 
 两个共享选区、勾选状态和浮层设置保存在 `%APPDATA%\尘Buff提醒器_追踪明度版\config.json`，不写回公共 `skills.json`。更新代码不会清空该用户目录。区域设置只保存坐标，不保存框选时的截图。运行时原图匹配自动搜索位置和尺寸。
 
-识别和播放音效在本机进行，运行时不上传画面、不调用在线语音服务；安装依赖需要联网。「保存诊断截图」会在本机保存游戏画面，反馈或发布前请自行检查个人信息。素材来源见 [ASSETS.md](ASSETS.md)。
+识别和播放音效在本机进行，运行时不上传画面、不调用在线语音服务；安装依赖需要联网。导出参数 JSON 与「保存诊断截图」会自动脱敏本机音频/模板绝对路径；但诊断截图本身包含截取区域内的游戏画面，反馈或发布前请自行检查个人信息。安全与隐私边界见 [SECURITY.md](SECURITY.md)，素材来源见 [ASSETS.md](ASSETS.md)。
 
 ## 测试与制作分发包
 
@@ -127,9 +137,16 @@ Buff 连续确认亮起后建立时间轴，相对亮度连续跃升后确认刷
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
-.\.venv\Scripts\python.exe scripts/build_release.py
+.\.venv\Scripts\python.exe scripts/build_release.py --output dist/yysls-overlay-source.zip
 ```
 
-分发包输出到 `dist/yysls-overlay.zip`，包含运行代码、`skills.json`、表中引用的 PNG、原有必要边框和四个提醒音。打包脚本按清单收集，不递归打包本地素材库、截图、个人配置或 Git 历史。分享自定义版本时仍应检查自己添加的资源内容。
+如需在本地打包 Windows 免安装 EXE（目录版 `--onedir`，`skills.json` 与 `assets/` 外置在 exe 同级目录）：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-exe.txt
+.\.venv\Scripts\python.exe scripts/build_exe.py --output dist/yysls-overlay-win64-exe.zip
+```
+
+源码分发包与 EXE 资源均按显式白名单收集，包含 `LICENSE`、`ASSETS.md`、`SECURITY.md`、`skills.json`、表中引用的 PNG、原有必要边框和四个提醒音，不递归打包本地素材库、截图、个人配置或 Git 历史。分享自定义版本时仍应检查自己添加的资源内容。
 
 自动测试覆盖配置校验、同一区域内多个图标识别与换槽、类别隔离、亮暗转换、遮挡保护、计时与资源打包。测试素材为技能原图、单个裁剪图标与合成画面；通过测试不代表实战准确率。Windows 游戏内多屏、实际冷却遮罩、复杂背景、Buff 换槽及录屏效果仍需实机验证。

@@ -12,7 +12,10 @@ class CatalogUI:
         self.app, self.root, self.save, self.selector = app, root, save_config, selector
         self.skills = load_catalog(root)
         self.engine = CatalogMonitor(root, self.skills, app.cfg)
-        self.icons = {s.id: Image.open(root/s.icon).convert('RGBA') for s in self.skills}
+        self.icons = {}
+        for s in self.skills:
+            with Image.open(root/s.icon) as im:
+                self.icons[s.id] = im.convert('RGBA')
         self.labels = {}
         self.dialog = None
         self.apply_defaults()
@@ -20,9 +23,9 @@ class CatalogUI:
     def apply_defaults(self):
         self.engine.cfg = self.app.cfg
         for skill in self.skills:
-            if skill.engine == 'legacy_loss':
+            if skill.engine == 'legacy_loss' and not self.app.cfg.get('loss_duration_customized'):
                 self.app.cfg['loss_duration'] = skill.cd
-            elif skill.engine == 'legacy_dizi':
+            elif skill.engine == 'legacy_dizi' and not self.app.cfg.get('dizi_cooldown_customized'):
                 self.app.cfg['dizi_cooldown_seconds'] = skill.cd
         # Absence from the table also removes legacy monitors.
         if not any(s.engine == 'legacy_loss' for s in self.skills):

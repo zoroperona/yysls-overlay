@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import re
+import threading
 
 import cv2
 import numpy as np
@@ -69,26 +70,30 @@ def load_catalog(root: Path) -> list[Skill]:
 class IconMatcher:
     """Match white transparent glyphs, retaining identity when they darken."""
     def __init__(self, path):
-        alpha = np.asarray(Image.open(path).convert('RGBA'))[..., 3]
+        with Image.open(path) as image:
+            alpha = np.asarray(image.convert('RGBA'))[..., 3]
         ys, xs = np.nonzero(alpha >= 32)
         if len(xs) < 20:
             raise ValueError('图标有效像素不足')
         self.alpha = alpha[ys.min():ys.max()+1, xs.min():xs.max()+1]
         self._templates = {}
 
-    def match(self, rgb, width=None):
-        if rgb.ndim != 3 or min(rgb.shape[:2]) < 6:
+    def match(self, rgb, width=None, gray=None):
+        if gray is None:
+            if rgb.ndim != 3 or min(rgb.shape[:2]) < 6:
+                return None
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        elif gray.ndim != 2 or min(gray.shape[:2]) < 6:
             return None
-        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
         if gray.std() < 3:
             return None
-        fit = min(rgb.shape[1], rgb.shape[0] * self.alpha.shape[1] / self.alpha.shape[0])
+        fit = min(gray.shape[1], gray.shape[0] * self.alpha.shape[1] / self.alpha.shape[0])
         widths = (range(max(6, round(width*.9)), round(width*1.1)+1) if width else
                   range(12, min(160, int(fit))+1, 2))
         best = None
         for w in widths:
             h = round(w*self.alpha.shape[0]/self.alpha.shape[1])
-            if min(w, h) < 6 or w > rgb.shape[1] or h > rgb.shape[0]:
+            if min(w, h) < 6 or w > gray.shape[1] or h > gray.shape[0]:
                 continue
             if w not in self._templates:
                 template = cv2.resize(self.alpha.astype(np.float32), (w, h))
@@ -146,7 +151,7 @@ class SkillState:
                     event = 'ready'
                     self.last_alert = now
             else:
-                if ratio <= float(settings.get('dizi_ready_off', .45)):
+                if ratio <= float(settings.get('dizi_ready_off', .35)):
                     if self.off_count == 0:
                         self.candidate = now
                     self.off_count += 1
@@ -194,10 +199,12 @@ class SkillState:
 class CatalogMonitor:
     def __init__(self, root, skills, cfg):
         self.skills, self.cfg = skills, cfg
+        self._lock = threading.Lock()
         self.matchers = {s.id: IconMatcher(root/s.icon) for s in skills if s.engine != 'legacy_loss'}
         self.states = {s.id: SkillState(s) for s in skills if s.engine != 'legacy_loss'}
         self.latest = {}
         self.widths = {}
+        self.category_widths = {}
         self.next_sample = 0
 
     def enabled(self, skill):
@@ -208,11 +215,13 @@ class CatalogMonitor:
         return bool(self.cfg.get('monitored_skills', {}).get(skill.id, False))
 
     def reset(self):
-        for state in self.states.values():
-            state.reset()
-        self.latest = {}
-        self.widths = {}
-        self.next_sample = 0
+        with self._lock:
+            for state in self.states.values():
+                state.reset()
+            self.latest = {}
+            self.widths = {}
+            self.category_widths = {}
+            self.next_sample = 0
 
     def region(self, category):
         key = {'debuff': 'loss_roi', 'qishu': 'qishu_roi'}[category]
@@ -224,45 +233,49 @@ class CatalogMonitor:
         return tuple(roi)
 
     def sample(self, capture, now, occluded_type):
-        if now < self.next_sample:
-            return None
-        self.next_sample = now+1/max(1, float(self.cfg.get('catalog_hz', 10)))
-        threshold = float(self.cfg.get('catalog_match_threshold', .8))
-        results = []
-        # Every enabled icon in a category sees the same frame, independent of slot order.
-        for category in ('debuff', 'qishu'):
-            skills = [s for s in self.skills if s.category == category
-                      and s.engine != 'legacy_loss' and self.enabled(s)]
-            if not skills:
-                continue
-            roi = self.region(category)
-            try:
-                if roi is None:
-                    raise ValueError('请先框选 '+('Debuff 栏区' if category == 'debuff' else '奇术区'))
-                rgb = capture.grab_rgb(roi)
-            except (occluded_type, ValueError, OSError) as exc:
+        with self._lock:
+            if now < self.next_sample:
+                return None
+            self.next_sample = now+1/max(1, float(self.cfg.get('catalog_hz', 10)))
+            threshold = float(self.cfg.get('catalog_match_threshold', .8))
+            results = []
+            # Every enabled icon in a category sees the same frame, independent of slot order.
+            for category in ('debuff', 'qishu'):
+                skills = [s for s in self.skills if s.category == category
+                          and s.engine != 'legacy_loss' and self.enabled(s)]
+                if not skills:
+                    continue
+                roi = self.region(category)
+                try:
+                    if roi is None:
+                        raise ValueError('请先框选 '+('Debuff 栏区' if category == 'debuff' else '奇术区'))
+                    rgb = capture.grab_rgb(roi)
+                except (occluded_type, ValueError, OSError) as exc:
+                    for skill in skills:
+                        results.append(dict(id=skill.id, visible=False, event=None, observed=now,
+                                            error='浮层遮挡，暂缓检测' if isinstance(exc, occluded_type) else str(exc)))
+                    continue
+                gray = (cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+                        if rgb.ndim == 3 and min(rgb.shape[:2]) >= 6 else None)
                 for skill in skills:
-                    results.append(dict(id=skill.id, visible=False, event=None, observed=now,
-                                        error='浮层遮挡，暂缓检测' if isinstance(exc, occluded_type) else str(exc)))
-                continue
-            for skill in skills:
-                matcher = self.matchers[skill.id]
-                width = self.widths.get(skill.id)
-                found = matcher.match(rgb, width)
-                if width is not None and (found is None or found['score'] < threshold):
-                    found = matcher.match(rgb)
-                present = found is not None and found['score'] >= threshold and found['brightness'] >= 12
-                if present:
-                    self.widths[skill.id] = found['width']
-                else:
-                    self.widths.pop(skill.id, None)
-                # White source glyphs need no per-skill screenshot or calibration mask.
-                white = max(100, min(255, float(self.cfg.get('dizi_white_threshold', 225))))
-                ratio = found['brightness']/white if present else 0
-                repeat = float(self.cfg.get('dizi_repeat_interval', 25)) if skill.engine == 'legacy_dizi' else None
-                result = self.states[skill.id].update(present, ratio, now,
-                            float(self.cfg.get('warning_before', 2)), repeat_interval=repeat,
-                            settings=self.cfg if skill.engine == 'legacy_dizi' else None)
-                result['box'] = found['box'] if present else None
-                results.append(result)
-        return results
+                    matcher = self.matchers[skill.id]
+                    width = self.widths.get(skill.id) or self.category_widths.get(category)
+                    found = matcher.match(rgb, width, gray=gray)
+                    if width is not None and (found is None or found['score'] < threshold):
+                        found = matcher.match(rgb, gray=gray)
+                    present = found is not None and found['score'] >= threshold and found['brightness'] >= 12
+                    if present:
+                        self.widths[skill.id] = found['width']
+                        self.category_widths[category] = found['width']
+                    else:
+                        self.widths.pop(skill.id, None)
+                    # White source glyphs need no per-skill screenshot or calibration mask.
+                    white = max(100, min(255, float(self.cfg.get('dizi_white_threshold', 225))))
+                    ratio = found['brightness']/white if present else 0
+                    repeat = float(self.cfg.get('dizi_repeat_interval', 25)) if skill.engine == 'legacy_dizi' else None
+                    result = self.states[skill.id].update(present, ratio, now,
+                                float(self.cfg.get('warning_before', 2)), repeat_interval=repeat,
+                                settings=self.cfg if skill.engine == 'legacy_dizi' else None)
+                    result['box'] = found['box'] if present else None
+                    results.append(result)
+            return results

@@ -27,7 +27,10 @@ def cooldown_icon(source, color, remaining=None, duration=0, show_number=True, s
     draw.rounded_rectangle((1, 1, size-2, size-2), radius=8, outline='#c4c9d0', width=2)
     if show_number and (unknown or (remaining is not None and duration > 0)):
         text = "?" if unknown else str(max(0, int(remaining)))
-        font = ImageFont.load_default(size=round(size*.42))
+        try:
+            font = ImageFont.load_default(size=round(size*.42))
+        except TypeError:
+            font = ImageFont.load_default()
         draw.text((size/2, size/2), text, anchor='mm', font=font, fill='white',
                   stroke_width=2, stroke_fill='black')
     base = base.convert('RGBA')

@@ -100,5 +100,75 @@ class PresentationTest(unittest.TestCase):
                         self.assertGreater(audio.getnframes()/audio.getframerate(), .3)
                         self.assertTrue(any(audio.readframes(audio.getnframes())))
 
+    def test_config_export_debug_sanitization_and_import_validation(self):
+        raw = dict(app.DEFAULT_CONFIG)
+        raw['custom_audio'] = r'C:\Users\alice\AppData\Roaming\tool\audio\loss.wav'
+        raw['dizi_custom_audio'] = '/Users/alice/Downloads/dizi.wav'
+        raw['identity_template'] = r'C:\Users\alice\secret.png'
+        raw['dizi_calibration'] = {'roi': [0, 0, 10, 10]}
+
+        exported = app.sanitize_config_for_export(raw)
+        for key in app.SENSITIVE_PATH_KEYS:
+            self.assertEqual(exported[key], '')
+        self.assertNotIn('dizi_calibration', exported)
+
+        debug_cfg = app.sanitize_config_for_debug(raw)
+        self.assertEqual(debug_cfg['custom_audio'], '<redacted>/loss.wav')
+        self.assertEqual(debug_cfg['dizi_custom_audio'], '<redacted>/dizi.wav')
+        self.assertNotIn('alice', json.dumps(debug_cfg))
+
+        imported = app.validate_imported_config({
+            'warning_before': 3.5,
+            'dizi_cooldown_seconds': 20,
+            'custom_audio': r'C:\Windows\System32\evil.wav',
+            'unknown_injected_key': 'drop_me',
+            'pause_hotkey': 'NotAKey',
+            'overlay_mode': 'invalid',
+        })
+        self.assertEqual(imported['warning_before'], 3.5)
+        self.assertEqual(imported['dizi_cooldown_seconds'], 20.0)
+        self.assertEqual(imported['custom_audio'], '')
+        self.assertNotIn('unknown_injected_key', imported)
+        self.assertEqual(imported['pause_hotkey'], 'NumLock')
+        self.assertEqual(imported['overlay_mode'], 'text')
+
+        for bad in (
+            ['not', 'a', 'dict'],
+            {'track_hz': 999},
+            {'refresh_low': 60, 'refresh_high': 50},
+            {'track_r1': 30, 'track_r2': 20, 'track_r3': 64},
+            {'loss_roi': [1, 2, 3]},
+            {'dizi_cooldown_seconds': -1},
+            {'dizi_cooldown_seconds': True},
+            {'monitored_skills': ['not-a-dict']},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                app.validate_imported_config(bad)
+
+    def test_screen_capture_close_thread_capture_releases_handle(self):
+        from unittest.mock import Mock
+        cap = app.ScreenCapture()
+        fake = Mock()
+        cap.local.cap = fake
+        cap.close_thread_capture()
+        fake.close.assert_called_once()
+        self.assertIsNone(cap.local.cap)
+
+    def test_resource_dir_prefers_exe_dir_for_onedir_frozen_builds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            exe_dir = base / 'app'
+            internal = exe_dir / '_internal'
+            exe_dir.mkdir()
+            internal.mkdir()
+            fake_exe = exe_dir / 'yysls-overlay.exe'
+            fake_exe.write_bytes(b'')
+            with patch.object(app.sys, 'frozen', True, create=True), \
+                 patch.object(app.sys, 'executable', str(fake_exe)), \
+                 patch.object(app.sys, '_MEIPASS', str(internal), create=True):
+                self.assertEqual(app.resource_dir(), internal.resolve())
+                (exe_dir / 'skills.json').write_text('{}', encoding='utf-8')
+                self.assertEqual(app.resource_dir(), exe_dir.resolve())
+
 if __name__ == '__main__':
     unittest.main()

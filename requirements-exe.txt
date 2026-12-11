@@ -1,0 +1,5 @@
+numpy>=1.26,<3
+opencv-python-headless>=4.10,<5
+Pillow>=10.4,<13
+mss>=9,<11
+pyinstaller>=6,<7

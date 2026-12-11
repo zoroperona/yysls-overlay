@@ -127,18 +127,18 @@ class CatalogTest(unittest.TestCase):
         self.assertIsNone(engine.region('qishu'))
 
     def test_config_rejects_external_paths_and_inconsistent_categories(self):
-        source = json.loads((ROOT/'skills.json').read_text())
+        source = json.loads((ROOT/'skills.json').read_text(encoding='utf-8'))
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for change in ({'icon': '../secret.png'}, {'icon': '/tmp/secret.png'},
                            {'cd': 0}, {'cd': float('nan')}, {'id': '../unsafe'},
                            {'category':'qishu'}, {'category':'other'}):
                 row = dict(source['skills'][0], **change)
-                (root/'skills.json').write_text(json.dumps({'version': 2, 'skills': [row]}))
+                (root/'skills.json').write_text(json.dumps({'version': 2, 'skills': [row]}), encoding='utf-8')
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     load_catalog(root)
             row = dict(source['skills'][0]); del row['category']
-            (root/'skills.json').write_text(json.dumps({'version':2, 'skills':[row]}))
+            (root/'skills.json').write_text(json.dumps({'version':2, 'skills':[row]}), encoding='utf-8')
             with self.assertRaises(ValueError):
                 load_catalog(root)
 
@@ -193,6 +193,22 @@ class StateTest(unittest.TestCase):
         self.assertIsNone(state.started)
         state.reset()
         self.assertFalse(state.visible)
+
+    def test_category_width_hint_and_precomputed_gray_match(self):
+        skills = load_catalog(ROOT)
+        cfg = {'monitored_skills': {'weiwei': True, 'imbalance': True},
+               'loss_roi': [0, 0, 480, 128], 'dizi_enabled': False, 'loss_enabled': False}
+        engine = CatalogMonitor(ROOT, skills, cfg)
+        matchers = {s.id: IconMatcher(ROOT/s.icon) for s in skills}
+        frame = icon_row(matchers, ['weiwei', 'imbalance'])
+        class Capture:
+            def grab_rgb(self, roi):
+                return frame
+        results = engine.sample(Capture(), 1.0, CaptureOccluded)
+        self.assertTrue(all(r['visible'] for r in results))
+        self.assertEqual(engine.category_widths.get('debuff'), 48)
+        engine.reset()
+        self.assertEqual(engine.category_widths, {})
 
 
 if __name__ == '__main__':

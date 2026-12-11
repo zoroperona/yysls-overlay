@@ -140,8 +140,10 @@ class OriginalAssets:
         return calibrated
 
     def write_preview(self, path):
-        glyph = Image.open(self.root / 'yysls_export/debuff_shihunluopo.png').convert('RGBA')
-        composite = Image.open(self.root / 'yysls_export/frame_debuff.png').convert('RGBA')
+        with Image.open(self.root / 'yysls_export/debuff_shihunluopo.png') as im:
+            glyph = im.convert('RGBA')
+        with Image.open(self.root / 'yysls_export/frame_debuff.png') as im:
+            composite = im.convert('RGBA')
         composite.alpha_composite(glyph, (4, 14))
         canvas = Image.new('RGB', (48 * 6, 72 * 3), '#26303b')
         canvas.paste(composite.resize((144, 216)), (0, 0), composite.resize((144, 216)))

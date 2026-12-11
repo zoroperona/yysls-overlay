@@ -17,7 +17,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "buff_reminder_v2_dizi_hotkey.py"
 
 class ReminderControlsTest(unittest.TestCase):
     def setUp(self):
-        tree = ast.parse(SOURCE.read_text())
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ReminderApp")
         self.env = dict(
             tk=types.SimpleNamespace(Tk=object, TclError=RuntimeError), deque=deque,
