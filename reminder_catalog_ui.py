@@ -121,10 +121,10 @@ class CatalogUI:
             self.app.root.deiconify()
             messagebox.showerror('截图失败', str(exc), parent=self.app.root)
 
-    def validate_start(self):
+    def validate_start(self, allow_empty=False):
         self.apply_defaults()
         enabled = [s for s in self.skills if self.engine.enabled(s)]
-        if not enabled:
+        if not enabled and not allow_empty:
             raise ValueError('请在监控列表中至少勾选一项')
         missing = [('Debuff 栏区' if c == 'debuff' else '奇术区') for c in ('debuff', 'qishu')
                    if any(s.category == c for s in enabled) and not self.engine.region(c)]

@@ -19,12 +19,44 @@ class ReminderControlsTest(unittest.TestCase):
     def setUp(self):
         tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ReminderApp")
+        from reminder_tingting import (
+            DEFAULT_TINGTING_BLUE_KEY,
+            DEFAULT_TINGTING_COOLDOWN,
+            DEFAULT_TINGTING_KEY,
+            DEFAULT_TINGTING_RED_KEY,
+            DEFAULT_TINGTING_SELECT_WINDOW,
+            TINGTING_CHOICE_KEYS,
+            TINGTING_CHOICE_VK,
+            TINGTING_SKILL_CHOICES,
+            TINGTING_SKILL_VK,
+            TingtingTracker,
+            VK_LBUTTON,
+            VK_RBUTTON,
+            format_tingting_badge,
+        )
         self.env = dict(
             tk=types.SimpleNamespace(Tk=object, TclError=RuntimeError), deque=deque,
             Path=Path, ROOT=Path("/nonexistent-test-assets"), Image=Mock(), math=math, sys=types.SimpleNamespace(platform="test"),
             clamp=lambda v, lo, hi: max(lo, min(hi, v)),
             save_config=Mock(), winsound=Mock(), threading=Mock(),
             messagebox=Mock(), filedialog=Mock(), wave=wave, shutil=shutil,
+            DEFAULT_TINGTING_BLUE_KEY=DEFAULT_TINGTING_BLUE_KEY,
+            DEFAULT_TINGTING_COOLDOWN=DEFAULT_TINGTING_COOLDOWN,
+            DEFAULT_TINGTING_KEY=DEFAULT_TINGTING_KEY,
+            DEFAULT_TINGTING_RED_KEY=DEFAULT_TINGTING_RED_KEY,
+            DEFAULT_TINGTING_SELECT_WINDOW=DEFAULT_TINGTING_SELECT_WINDOW,
+            TINGTING_CHOICE_KEYS=TINGTING_CHOICE_KEYS,
+            TINGTING_CHOICE_VK=TINGTING_CHOICE_VK,
+            TINGTING_SKILL_CHOICES=TINGTING_SKILL_CHOICES,
+            TINGTING_SKILL_VK=TINGTING_SKILL_VK,
+            TingtingTracker=TingtingTracker,
+            TingtingIconMatcher=Mock(),
+            TINGTING_CHOICE_ICON_PATH=Path("/nonexistent-test-assets/choice.png"),
+            TINGTING_BLOCK_ICON_PATH=Path("/nonexistent-test-assets/block.png"),
+            save_diamond_template=Mock(),
+            VK_LBUTTON=VK_LBUTTON,
+            VK_RBUTTON=VK_RBUTTON,
+            format_tingting_badge=format_tingting_badge,
         )
         exec(compile(ast.Module(body=[cls], type_ignores=[]), str(SOURCE), "exec"), self.env)
         self.app = self.env["ReminderApp"].__new__(self.env["ReminderApp"])

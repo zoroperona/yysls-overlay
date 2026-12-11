@@ -25,6 +25,22 @@ from reminder_presentation import format_reminder, cooldown_icon, dizi_icon_stat
 from reminder_capture import CaptureGuard, CaptureOccluded, exclude_window_from_capture
 from reminder_timing import RelativeRefreshDetector
 from reminder_catalog_ui import CatalogUI
+from reminder_tingting import (
+    DEFAULT_TINGTING_BLUE_KEY,
+    DEFAULT_TINGTING_COOLDOWN,
+    DEFAULT_TINGTING_KEY,
+    DEFAULT_TINGTING_RED_KEY,
+    DEFAULT_TINGTING_SELECT_WINDOW,
+    TINGTING_CHOICE_KEYS,
+    TINGTING_CHOICE_VK,
+    TINGTING_SKILL_CHOICES,
+    TINGTING_SKILL_VK,
+    TingtingTracker,
+    VK_LBUTTON,
+    VK_RBUTTON,
+    format_tingting_badge,
+)
+from reminder_tingting_vision import TingtingIconMatcher, save_diamond_template
 
 try:
     import mss
@@ -41,7 +57,7 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 
 
 APP_NAME = "尘Buff提醒器_追踪明度版"
-APP_VERSION = "v2.6.1 双区域监控"
+APP_VERSION = "v2.7.0 双区域监控 + 霆霆"
 ICON_W = 43
 ICON_H = 63
 
@@ -65,6 +81,8 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 AUDIO_DIR = CONFIG_DIR / "audio"
 DEBUG_DIR = CONFIG_DIR / "debug"
 DIZI_TEMPLATE_PATH = CONFIG_DIR / "dizi_template.npz"
+TINGTING_CHOICE_ICON_PATH = CONFIG_DIR / "tingting_q_choice.png"
+TINGTING_BLOCK_ICON_PATH = CONFIG_DIR / "tingting_q_block.png"
 
 
 # Windows virtual-key codes used for the global pause/resume hotkey.
@@ -194,6 +212,16 @@ DEFAULT_CONFIG = {
     # Global pause / resume hotkey
     "pause_hotkey": "NumLock",
 
+    # TingTing martial-skill Red/Blue color tracker (visual-only, no audio)
+    "tingting_enabled": False,
+    "tingting_skill_key": DEFAULT_TINGTING_KEY,
+    "tingting_red_key": DEFAULT_TINGTING_RED_KEY,
+    "tingting_blue_key": DEFAULT_TINGTING_BLUE_KEY,
+    "tingting_select_window": DEFAULT_TINGTING_SELECT_WINDOW,
+    "tingting_cooldown": DEFAULT_TINGTING_COOLDOWN,
+    "tingting_overlay_position": None,
+    "tingting_q_roi": [],
+
     # Template overrides. Empty = bundled.
     "identity_template": "",
     "tracking_template": "",
@@ -289,10 +317,38 @@ def validate_imported_config(data) -> dict:
 
     if str(cfg.get("pause_hotkey", "NumLock")) not in HOTKEY_VK:
         cfg["pause_hotkey"] = "NumLock"
+    cfg["tingting_enabled"] = bool(cfg.get("tingting_enabled", False))
+    if str(cfg.get("tingting_skill_key", DEFAULT_TINGTING_KEY)) not in TINGTING_SKILL_VK:
+        cfg["tingting_skill_key"] = DEFAULT_TINGTING_KEY
+    if str(cfg.get("tingting_red_key", DEFAULT_TINGTING_RED_KEY)) not in TINGTING_CHOICE_VK:
+        cfg["tingting_red_key"] = DEFAULT_TINGTING_RED_KEY
+    if str(cfg.get("tingting_blue_key", DEFAULT_TINGTING_BLUE_KEY)) not in TINGTING_CHOICE_VK:
+        cfg["tingting_blue_key"] = DEFAULT_TINGTING_BLUE_KEY
+    tt_win = cfg.get("tingting_select_window", DEFAULT_TINGTING_SELECT_WINDOW)
+    if isinstance(tt_win, bool):
+        raise ValueError("tingting_select_window 类型无效")
+    tt_win = float(tt_win)
+    if not math.isfinite(tt_win) or not (0.5 <= tt_win <= 15.0):
+        raise ValueError("tingting_select_window 超出范围 0.5～15")
+    cfg["tingting_select_window"] = tt_win
+    tt_cd = cfg.get("tingting_cooldown", DEFAULT_TINGTING_COOLDOWN)
+    if isinstance(tt_cd, bool):
+        raise ValueError("tingting_cooldown 类型无效")
+    tt_cd = float(tt_cd)
+    if not math.isfinite(tt_cd) or not (0.0 <= tt_cd <= 60.0):
+        raise ValueError("tingting_cooldown 超出范围 0～60")
+    cfg["tingting_cooldown"] = tt_cd
+    tt_pos = cfg.get("tingting_overlay_position")
+    if tt_pos is not None:
+        if (isinstance(tt_pos, (list, tuple)) and len(tt_pos) == 2
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in tt_pos)):
+            cfg["tingting_overlay_position"] = [int(tt_pos[0]), int(tt_pos[1])]
+        else:
+            cfg["tingting_overlay_position"] = None
     if cfg.get("overlay_mode") not in ("text", "icon"):
         cfg["overlay_mode"] = "text"
     cfg["dizi_icon_timer"] = "cooldown"
-    for roi_key in ("loss_roi", "qishu_roi"):
+    for roi_key in ("loss_roi", "qishu_roi", "tingting_q_roi"):
         roi = cfg.get(roi_key, [])
         if roi in (None, []):
             cfg[roi_key] = []
@@ -1339,39 +1395,178 @@ class RegionSelector(tk.Toplevel):
         self.start = None
         self.rect = None
         self.selection_box = None
-        self.attributes("-fullscreen", True)
-        self.attributes("-topmost", True)
         self.title(title)
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.source_size = screenshot.size
         self.screen_origin = screenshot.info.get("screen_origin", (0, 0))
-        self.display_size = (sw, sh)
-        self.image = screenshot.resize((sw, sh), Image.Resampling.LANCZOS)
+
+        # On Windows multi-monitor / ultrawide setups, span the virtual desktop at
+        # exact 1:1 native pixels instead of squashing all screens onto the primary display.
+        native_virtual = False
+        vx, vy = self.screen_origin
+        pw, ph = self.winfo_screenwidth(), self.winfo_screenheight()
+        if sys.platform == "win32":
+            try:
+                user32 = ctypes.windll.user32
+                m_vx, m_vy, m_vw, m_vh = [user32.GetSystemMetrics(i) for i in (76, 77, 78, 79)]
+                pw, ph = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+                if (m_vw, m_vh) == self.source_size:
+                    vx, vy = m_vx, m_vy
+                    self.screen_origin = (vx, vy)
+                    native_virtual = True
+            except Exception:
+                pass
+
+        if native_virtual:
+            sw, sh = self.source_size
+            self.overrideredirect(True)
+            self.attributes("-topmost", True)
+            self.geometry(f"{sw}x{sh}+{vx}+{vy}")
+            self.display_size = (sw, sh)
+            self.display_offset = (0, 0)
+            self.image = screenshot
+            bar_x = max(0, -vx)
+            bar_y = max(0, -vy)
+            bar_w = min(pw, sw - bar_x)
+        else:
+            self.attributes("-fullscreen", True)
+            self.attributes("-topmost", True)
+            sw, sh = pw, ph
+            # Preserve aspect ratio (letterbox) so ultrawide screenshots never distort.
+            scale = min(sw / max(1, self.source_size[0]), sh / max(1, self.source_size[1]))
+            dw = max(1, int(round(self.source_size[0] * scale)))
+            dh = max(1, int(round(self.source_size[1] * scale)))
+            ox = (sw - dw) // 2
+            oy = (sh - dh) // 2
+            self.display_size = (dw, dh)
+            self.display_offset = (ox, oy)
+            self.image = screenshot.resize((dw, dh), Image.Resampling.LANCZOS)
+            bar_x, bar_y, bar_w = 0, 0, sw
+
         self.photo = ImageTk.PhotoImage(self.image)
         self.canvas = tk.Canvas(
-            self, width=sw, height=sh, cursor="cross", highlightthickness=0
+            self, width=sw, height=sh, bg="#0b0e14", cursor="cross", highlightthickness=0
         )
         self.canvas.pack(fill="both", expand=True)
-        self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
-        self.canvas.create_rectangle(0, 0, sw, 42, fill="#111111", outline="")
-        hint = "鼠标拖动框选，Enter 确认，Esc 取消" if self.confirm_on_enter else "拖动框选，Esc 取消"
+        self.canvas.create_image(
+            self.display_offset[0], self.display_offset[1], image=self.photo, anchor="nw"
+        )
+        self.canvas.create_rectangle(bar_x, bar_y, bar_x + bar_w, bar_y + 44, fill="#111111", outline="")
+        hint = "鼠标拖动框选后点「✓ 确认」/ 双击 / Enter，Esc 或右键取消" if self.confirm_on_enter else "拖动框选，Esc/右键 取消"
         self.canvas.create_text(
-            sw // 2, 21,
+            bar_x + bar_w // 2, bar_y + 22,
             text=f"{title}：{hint}",
             fill="white", font=("Microsoft YaHei UI", 15, "bold")
         )
+        self._canvas_size = (sw, sh)
+        self._action_win = None
+        self._action_frame = None
+        self._key_poll_id = None
+        self._key_primed = False
+        self._enter_was_down = False
+        self._esc_was_down = False
         self.canvas.bind("<ButtonPress-1>", self.on_down)
         self.canvas.bind("<B1-Motion>", self.on_move)
         self.canvas.bind("<ButtonRelease-1>", self.on_up)
-        self.bind("<Escape>", lambda _e: self.destroy())
+        self.canvas.bind("<Double-Button-1>", self._on_double_click)
+        self.canvas.bind("<Button-3>", lambda _e: self._close())
+        self.bind("<Escape>", lambda _e: self._close())
         if self.confirm_on_enter:
             self.bind("<Return>", self.confirm_selection)
             self.bind("<KP_Enter>", self.confirm_selection)
+        self.lift()
         self.focus_force()
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+        if sys.platform == "win32":
+            self._key_poll_id = self.after(30, self._poll_win_keys)
+
+    def _clear_action_bar(self):
+        if self._action_win is not None:
+            try:
+                self.canvas.delete(self._action_win)
+            except tk.TclError:
+                pass
+            self._action_win = None
+        if self._action_frame is not None:
+            try:
+                self._action_frame.destroy()
+            except tk.TclError:
+                pass
+            self._action_frame = None
+
+    def _show_action_bar(self, box):
+        self._clear_action_bar()
+        frame = tk.Frame(self.canvas, bg="#0f172a", padx=4, pady=4, relief="solid", bd=1)
+        tk.Button(
+            frame, text="✓ 确认框选", command=self.confirm_selection,
+            bg="#16a34a", fg="#ffffff", activebackground="#15803d", activeforeground="#ffffff",
+            font=("Microsoft YaHei UI", 11, "bold"), relief="flat", padx=12, pady=4, cursor="hand2"
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            frame, text="✕ 取消", command=self._close,
+            bg="#334155", fg="#ffffff", activebackground="#475569", activeforeground="#ffffff",
+            font=("Microsoft YaHei UI", 11), relief="flat", padx=10, pady=4, cursor="hand2"
+        ).pack(side="left")
+        self._action_frame = frame
+        sw, sh = self._canvas_size
+        ax = max(12, min(sw - 220, int(box[0])))
+        ay = int(box[3]) + 10
+        if ay > sh - 56:
+            ay = max(52, int(box[1]) - 46)
+        self._action_win = self.canvas.create_window(ax, ay, window=frame, anchor="nw")
+
+    def _poll_win_keys(self):
+        self._key_poll_id = None
+        if not self.winfo_exists():
+            return
+        try:
+            user32 = ctypes.windll.user32
+            enter_down = bool(int(user32.GetAsyncKeyState(0x0D)) & 0x8000)
+            esc_down = bool(int(user32.GetAsyncKeyState(0x1B)) & 0x8000)
+            if not self._key_primed:
+                self._key_primed = True
+                self._enter_was_down = enter_down
+                self._esc_was_down = esc_down
+            else:
+                if esc_down and not self._esc_was_down:
+                    self._close()
+                    return
+                if self.confirm_on_enter and enter_down and not self._enter_was_down and self.selection_box is not None:
+                    self.confirm_selection()
+                    return
+                self._enter_was_down = enter_down
+                self._esc_was_down = esc_down
+        except Exception:
+            pass
+        if self.winfo_exists():
+            self._key_poll_id = self.after(30, self._poll_win_keys)
+
+    def _close(self):
+        if self._key_poll_id is not None:
+            try:
+                self.after_cancel(self._key_poll_id)
+            except Exception:
+                pass
+            self._key_poll_id = None
+        self._clear_action_bar()
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+    def _on_double_click(self, event):
+        if self.confirm_on_enter and self.selection_box is not None:
+            x0, y0, x1, y1 = self.selection_box
+            if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+                self.confirm_selection()
 
     def on_down(self, event):
         self.start = (event.x, event.y)
         self.selection_box = None
+        self._clear_action_bar()
         if self.rect:
             self.canvas.delete(self.rect)
         self.rect = self.canvas.create_rectangle(
@@ -1392,29 +1587,37 @@ class RegionSelector(tk.Toplevel):
         x1, y1 = event.x, event.y
         box = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
         self.start = None
-        if box[2] - box[0] < self.min_w or box[3] - box[1] < self.min_h:
+        mapped = self.screen_box(box)
+        if mapped[2] - mapped[0] < self.min_w or mapped[3] - mapped[1] < self.min_h:
             self.selection_box = None
             return
 
         if self.confirm_on_enter:
-            # 保留绿色框，允许继续重拖；只有按 Enter 才真正保存。
+            # 保留绿色框并弹出确认按钮，支持点确认 / 双击 / Enter。
             self.selection_box = box
+            self._show_action_bar(box)
         else:
-            self.callback(self.screen_box(box))
-            self.destroy()
+            self.callback(mapped)
+            self._close()
 
     def confirm_selection(self, _event=None):
         if self.selection_box is None:
             return
         box = self.selection_box
-        self.callback(self.screen_box(box))
-        self.destroy()
+        self.selection_box = None
+        mapped = self.screen_box(box)
+        self._close()
+        self.callback(mapped)
 
     def screen_box(self, box):
+        dx, dy = getattr(self, "display_offset", (0, 0))
         sx, sy = self.source_size[0]/self.display_size[0], self.source_size[1]/self.display_size[1]
         ox, oy = self.screen_origin
-        return [round(box[0]*sx)+ox, round(box[1]*sy)+oy,
-                round(box[2]*sx)+ox, round(box[3]*sy)+oy]
+        x0 = max(0, min(self.source_size[0], round((box[0]-dx)*sx)))
+        y0 = max(0, min(self.source_size[1], round((box[1]-dy)*sy)))
+        x1 = max(0, min(self.source_size[0], round((box[2]-dx)*sx)))
+        y1 = max(0, min(self.source_size[1], round((box[3]-dy)*sy)))
+        return [x0+ox, y0+oy, x1+ox, y1+oy]
 
 
 PARAM_TABS = {
@@ -1649,8 +1852,8 @@ class ReminderApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(f"尘 Buff 提醒器 {APP_VERSION}｜原图识别 + 明度提醒")
-        self.root.geometry("790x740")
-        self.root.minsize(730, 680)
+        self.root.geometry("830x920")
+        self.root.minsize(770, 810)
 
         self.cfg = load_config()
         self.catalog = CatalogUI(self, ROOT, save_config, RegionSelector)
@@ -1665,6 +1868,23 @@ class ReminderApp:
             self.template_error = str(exc)
         self.refresh_detector = RefreshDetector(self.cfg)
         self.dizi_detector = DiziDetector(self.cfg)
+        self.tingting_tracker = TingtingTracker(
+            select_window=self.cfg.get("tingting_select_window", DEFAULT_TINGTING_SELECT_WINDOW),
+            cooldown=self.cfg.get("tingting_cooldown", DEFAULT_TINGTING_COOLDOWN),
+        )
+        self.tingting_matcher = None
+        try:
+            self.tingting_matcher = TingtingIconMatcher(
+                self._tingting_choice_icon_path(), TINGTING_BLOCK_ICON_PATH
+            )
+        except Exception:
+            try:
+                self.tingting_matcher = TingtingIconMatcher()
+            except Exception:
+                self.tingting_matcher = None
+        self._tingting_q_lock = threading.Lock()
+        self._tingting_q_latest = None
+        self._tingting_live_weapon = None
 
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
@@ -1687,6 +1907,10 @@ class ReminderApp:
         self.overlay_drag = None
         self.overlay_timer = None
         self.overlay_kind = "text"
+        self.tingting_overlay = None
+        self.tingting_overlay_preview = False
+        self.tingting_overlay_drag = None
+        self._tingting_overlay_parts = None
         self.icon_timer = None
         self._icon_sources = []
         for _rel in ("yysls_export/debuff_shihunluopo.png", "yysls_export/dizi.png"):
@@ -1843,6 +2067,137 @@ class ReminderApp:
             row=0, column=2, columnspan=2, sticky="w", padx=(8, 0)
         )
 
+        tingting = ttk.LabelFrame(outer, text="霆霆流派｜武学技红蓝记录（双枪 Q 识别 · 独立浮层 · 无音效）", padding=10)
+        tingting.pack(fill="x", pady=6)
+
+        tt_row1 = ttk.Frame(tingting)
+        tt_row1.pack(fill="x")
+        self.tingting_enabled_var = tk.BooleanVar(
+            value=bool(self.cfg.get("tingting_enabled", False))
+        )
+        ttk.Checkbutton(
+            tt_row1, text="启用霆霆红蓝记录", variable=self.tingting_enabled_var,
+            command=self.apply_tingting_quick
+        ).pack(side="left")
+
+        ttk.Label(tt_row1, text="武学技").pack(side="left", padx=(10, 3))
+        tt_key = str(self.cfg.get("tingting_skill_key", DEFAULT_TINGTING_KEY))
+        if tt_key not in TINGTING_SKILL_VK:
+            tt_key = DEFAULT_TINGTING_KEY
+        self.tingting_key_var = tk.StringVar(value=tt_key)
+        self.tingting_key_combo = ttk.Combobox(
+            tt_row1, textvariable=self.tingting_key_var,
+            values=TINGTING_SKILL_CHOICES, state="readonly", width=6
+        )
+        self.tingting_key_combo.pack(side="left")
+        self.tingting_key_combo.bind("<<ComboboxSelected>>", self.apply_tingting_quick)
+
+        ttk.Label(tt_row1, text="红键").pack(side="left", padx=(8, 3))
+        tt_red = str(self.cfg.get("tingting_red_key", DEFAULT_TINGTING_RED_KEY))
+        if tt_red not in TINGTING_CHOICE_VK:
+            tt_red = DEFAULT_TINGTING_RED_KEY
+        self.tingting_red_key_var = tk.StringVar(value=tt_red)
+        tt_red_combo = ttk.Combobox(
+            tt_row1, textvariable=self.tingting_red_key_var,
+            values=TINGTING_CHOICE_KEYS, state="readonly", width=7
+        )
+        tt_red_combo.pack(side="left")
+        tt_red_combo.bind("<<ComboboxSelected>>", self.apply_tingting_quick)
+
+        ttk.Label(tt_row1, text="蓝键").pack(side="left", padx=(8, 3))
+        tt_blue = str(self.cfg.get("tingting_blue_key", DEFAULT_TINGTING_BLUE_KEY))
+        if tt_blue not in TINGTING_CHOICE_VK:
+            tt_blue = DEFAULT_TINGTING_BLUE_KEY
+        self.tingting_blue_key_var = tk.StringVar(value=tt_blue)
+        tt_blue_combo = ttk.Combobox(
+            tt_row1, textvariable=self.tingting_blue_key_var,
+            values=TINGTING_CHOICE_KEYS, state="readonly", width=7
+        )
+        tt_blue_combo.pack(side="left")
+        tt_blue_combo.bind("<<ComboboxSelected>>", self.apply_tingting_quick)
+
+        ttk.Label(tt_row1, text="选色").pack(side="left", padx=(8, 3))
+        self.tingting_window_var = tk.DoubleVar(
+            value=float(self.cfg.get("tingting_select_window", DEFAULT_TINGTING_SELECT_WINDOW))
+        )
+        tt_win_spin = ttk.Spinbox(
+            tt_row1, from_=0.5, to=15.0, increment=0.5,
+            textvariable=self.tingting_window_var, width=4,
+            command=self.apply_tingting_quick
+        )
+        tt_win_spin.pack(side="left")
+        tt_win_spin.bind("<FocusOut>", self.apply_tingting_quick)
+        tt_win_spin.bind("<Return>", self.apply_tingting_quick)
+        ttk.Label(tt_row1, text="s").pack(side="left", padx=(1, 0))
+
+        ttk.Label(tt_row1, text="冷却").pack(side="left", padx=(8, 3))
+        self.tingting_cd_var = tk.DoubleVar(
+            value=float(self.cfg.get("tingting_cooldown", DEFAULT_TINGTING_COOLDOWN))
+        )
+        tt_cd_spin = ttk.Spinbox(
+            tt_row1, from_=0.0, to=60.0, increment=0.5,
+            textvariable=self.tingting_cd_var, width=4,
+            command=self.apply_tingting_quick
+        )
+        tt_cd_spin.pack(side="left")
+        tt_cd_spin.bind("<FocusOut>", self.apply_tingting_quick)
+        tt_cd_spin.bind("<Return>", self.apply_tingting_quick)
+        ttk.Label(tt_row1, text="s").pack(side="left", padx=(1, 0))
+
+        tt_row2 = ttk.Frame(tingting)
+        tt_row2.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            tt_row2, text="框选并采集抉择枪 Q", command=self.setup_tingting_choice_q
+        ).pack(side="left")
+        ttk.Button(
+            tt_row2, text="采集格挡枪 Q（免重框）", command=self.capture_tingting_block_q
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            tt_row2, text="导入抉择枪 Q 图", command=self.import_tingting_choice_icon
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            tt_row2, text="清除 Q 识别", command=self.clear_tingting_q_vision
+        ).pack(side="left", padx=(6, 0))
+
+        tt_row2b = ttk.Frame(tingting)
+        tt_row2b.pack(fill="x", pady=(6, 0))
+        self.tingting_vision_var = tk.StringVar(value="")
+        ttk.Label(
+            tt_row2b, textvariable=self.tingting_vision_var,
+            font=("Microsoft YaHei UI", 9, "bold"), foreground="#0f766e"
+        ).pack(side="left")
+        if sys.platform == "win32":
+            if self._is_admin():
+                ttk.Label(
+                    tt_row2b, text="✓ 管理员权限（可监听游戏按键）",
+                    foreground="#15803d"
+                ).pack(side="right")
+            else:
+                ttk.Button(
+                    tt_row2b, text="以管理员身份重启", command=self.relaunch_as_admin
+                ).pack(side="right", padx=(6, 0))
+                ttk.Label(
+                    tt_row2b, text="⚠ 普通权限：管理员游戏下无法监听按键",
+                    foreground="#b45309", font=("Microsoft YaHei UI", 9, "bold")
+                ).pack(side="right")
+
+        tt_row3 = ttk.Frame(tingting)
+        tt_row3.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            tt_row3, text="预览并拖动浮层", command=self.toggle_tingting_preview
+        ).pack(side="left")
+        ttk.Button(
+            tt_row3, text="清空颜色", command=self.reset_tingting
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            tt_row3, text="恢复浮层位置", command=self.reset_tingting_overlay_position
+        ).pack(side="left", padx=(8, 0))
+        self.tingting_status_var = tk.StringVar(value="未记录（按武学技后选红 / 蓝）")
+        ttk.Label(
+            tt_row3, textvariable=self.tingting_status_var,
+            font=("Microsoft YaHei UI", 9, "bold"), foreground="#334155"
+        ).pack(side="left", padx=(12, 0))
+
         status = ttk.LabelFrame(outer, text="实时状态", padding=10)
         status.pack(fill="x", pady=6)
         status.columnconfigure(1, weight=1)
@@ -1921,6 +2276,12 @@ class ReminderApp:
             f"• 笛子：{'启用' if self.cfg.get('dizi_enabled', True) else '关闭'}｜"
             f"奇术区{'已设置' if self.catalog.engine.region('qishu') else '未设置'}｜"
             f"持续可用每 {float(self.cfg.get('dizi_repeat_interval',25.0)):.0f}s 重复提醒",
+            f"• 霆霆红蓝记录：{'启用' if self.cfg.get('tingting_enabled', False) else '关闭'}｜"
+            f"武学技 {self.cfg.get('tingting_skill_key', DEFAULT_TINGTING_KEY)}｜"
+            f"红 {self.cfg.get('tingting_red_key', DEFAULT_TINGTING_RED_KEY)} / 蓝 {self.cfg.get('tingting_blue_key', DEFAULT_TINGTING_BLUE_KEY)}｜"
+            f"选色 {float(self.cfg.get('tingting_select_window', DEFAULT_TINGTING_SELECT_WINDOW)):.1f}s｜"
+            f"冷却 {float(self.cfg.get('tingting_cooldown', DEFAULT_TINGTING_COOLDOWN)):.1f}s｜"
+            f"{self._tingting_vision_summary()}（无音效）",
         ]
         self.summary.configure(state="normal")
         self.summary.delete("1.0", "end")
@@ -1934,6 +2295,8 @@ class ReminderApp:
                 text=("✓ 已设置奇术共享区域" if self.catalog.engine.region("qishu")
                       else "尚未框选奇术区")
             )
+        if hasattr(self, "tingting_vision_var"):
+            self.tingting_vision_var.set(self._tingting_vision_summary())
 
     def apply_quick(self):
         try:
@@ -1975,35 +2338,121 @@ class ReminderApp:
         last_vk = None
         was_down = False
         debounce_until = 0.0
+        tt_primed = False
+        tt_last_sig = None
+        tt_vk_down = {}
+        tt_last_push = 0.0
+        tt_had_countdown = False
 
-        while not self.hotkey_stop_event.is_set():
-            try:
-                key = str(self.cfg.get("pause_hotkey", "NumLock"))
-                vk = HOTKEY_VK.get(key, HOTKEY_VK["NumLock"])
+        try:
+            while not self.hotkey_stop_event.is_set():
+                try:
+                    key = str(self.cfg.get("pause_hotkey", "NumLock"))
+                    vk = HOTKEY_VK.get(key, HOTKEY_VK["NumLock"])
 
-                state = int(user32.GetAsyncKeyState(vk)) & 0xFFFF
-                down = bool(state & 0x8000)
-                pressed_since_last_call = bool(state & 0x0001)
-                now = time.monotonic()
+                    state = int(user32.GetAsyncKeyState(vk)) & 0xFFFF
+                    down = bool(state & 0x8000)
+                    pressed_since_last_call = bool(state & 0x0001)
+                    now = time.monotonic()
 
-                if vk != last_vk:
-                    # 换键后先同步当前物理状态，避免切换选项时误触发。
-                    last_vk = vk
-                    was_down = down
-                    debounce_until = now + 0.15
-                else:
-                    rising_edge = down and not was_down
-                    if (rising_edge or pressed_since_last_call) and now >= debounce_until:
-                        # Tk 只能由主线程操作，所以只投递消息。
-                        self.messages.put({"type": "hotkey_toggle", "key": key})
-                        debounce_until = now + 0.25
-                    was_down = down
+                    if vk != last_vk:
+                        # 换键后先同步当前物理状态，避免切换选项时误触发。
+                        last_vk = vk
+                        was_down = down
+                        debounce_until = now + 0.15
+                    else:
+                        rising_edge = down and not was_down
+                        if (rising_edge or pressed_since_last_call) and now >= debounce_until:
+                            # Tk 只能由主线程操作，所以只投递消息。
+                            self.messages.put({"type": "hotkey_toggle", "key": key})
+                            debounce_until = now + 0.25
+                        was_down = down
 
-            except Exception:
-                pass
+                    tingting_active = (
+                        bool(self.cfg.get("tingting_enabled", False))
+                        and self.worker is not None
+                        and self.worker.is_alive()
+                        and not self.pause_event.is_set()
+                        and self.tingting_overlay_drag is None
+                        and self.overlay_drag is None
+                    )
+                    if not tingting_active:
+                        tt_primed = False
+                        tt_had_countdown = False
+                    else:
+                        tt_key = str(self.cfg.get("tingting_skill_key", DEFAULT_TINGTING_KEY))
+                        tt_vk = TINGTING_SKILL_VK.get(tt_key, TINGTING_SKILL_VK[DEFAULT_TINGTING_KEY])
+                        red_name = str(self.cfg.get("tingting_red_key", DEFAULT_TINGTING_RED_KEY))
+                        blue_name = str(self.cfg.get("tingting_blue_key", DEFAULT_TINGTING_BLUE_KEY))
+                        red_vks = TINGTING_CHOICE_VK.get(red_name, (VK_LBUTTON,))
+                        blue_vks = TINGTING_CHOICE_VK.get(blue_name, (0x52,))
+                        sig = (tt_vk, red_vks, blue_vks)
+                        all_vks = (tt_vk,) + red_vks + blue_vks
+                        raw_states = {
+                            code: int(user32.GetAsyncKeyState(code)) & 0xFFFF
+                            for code in set(all_vks)
+                        }
+                        curr_down = {code: bool(st & 0x8000) for code, st in raw_states.items()}
+                        curr_lsb = {code: bool(st & 0x0001) for code, st in raw_states.items()}
+                        if not tt_primed or sig != tt_last_sig:
+                            tt_primed = True
+                            tt_last_sig = sig
+                            tt_vk_down = curr_down
+                        else:
+                            skill_prev = tt_vk_down.get(tt_vk, False)
+                            skill_edge = (curr_down[tt_vk] and not skill_prev) or (
+                                not curr_down[tt_vk] and not skill_prev and curr_lsb[tt_vk]
+                            )
+                            red_edge = any(
+                                (curr_down[c] and not tt_vk_down.get(c, False))
+                                or (not curr_down[c] and not tt_vk_down.get(c, False) and curr_lsb[c])
+                                for c in red_vks
+                            )
+                            blue_edge = any(
+                                (curr_down[c] and not tt_vk_down.get(c, False))
+                                or (not curr_down[c] and not tt_vk_down.get(c, False) and curr_lsb[c])
+                                for c in blue_vks
+                            )
+                            tt_vk_down = curr_down
+                            if skill_edge and not self.tingting_tracker.waiting:
+                                allowed, weapon_res = self._verify_tingting_choice_spear(now)
+                                if os.getenv("YYSLS_DEBUG_KEYS"):
+                                    print(
+                                        f"[TT] skill_key={tt_key} edge -> allowed={allowed} res={weapon_res}",
+                                        flush=True,
+                                    )
+                                if weapon_res is not None:
+                                    self.messages.put({"type": "tingting_weapon", "result": weapon_res})
+                                if not allowed:
+                                    skill_edge = False
+                            if self.tingting_tracker.waiting and (red_edge or blue_edge):
+                                if os.getenv("YYSLS_DEBUG_KEYS"):
+                                    print(
+                                        f"[TT] choice edge -> red={red_edge} ({red_name}) blue={blue_edge} ({blue_name})",
+                                        flush=True,
+                                    )
+                            changed, snap = self.tingting_tracker.step_keys(
+                                now, skill_edge, red_edge, blue_edge
+                            )
+                            has_countdown = bool(snap["waiting"] or snap["cooldown_remaining"] > 0.0)
+                            should_push = (
+                                changed
+                                or (has_countdown and now - tt_last_push >= 0.1)
+                                or (tt_had_countdown and not has_countdown)
+                            )
+                            tt_had_countdown = has_countdown
+                            if should_push:
+                                tt_last_push = now
+                                self.messages.put({"type": "tingting_state", "state": snap})
 
-            # 5 ms 足够轻，同时远低于普通短按键持续时间。
-            self.hotkey_stop_event.wait(0.005)
+                except Exception as exc:
+                    print(f"[hotkey_loop] error: {exc}", file=sys.stderr, flush=True)
+
+                # 5 ms 足够轻，同时远低于普通短按键持续时间。
+                self.hotkey_stop_event.wait(0.005)
+        finally:
+            if hasattr(self, "capture") and hasattr(self.capture, "close_thread_capture"):
+                self.capture.close_thread_capture()
 
     def toggle_pause(self):
         if not (self.worker and self.worker.is_alive()):
@@ -2020,9 +2469,12 @@ class ReminderApp:
                 self.birth_count = 0
                 self.birth_first_t = None
                 self.dizi_detector.reset_state()
+                self.tingting_tracker.reset()
             self.vars["monitor"].set(f"已暂停｜{key} 继续")
             self.vars["dizi"].set("已暂停")
             self.vars["dizi_repeat"].set("-")
+            if hasattr(self, "tingting_status_var"):
+                self.tingting_status_var.set("已暂停（继续后重新记录）")
             try:
                 if winsound is not None:
                     winsound.PlaySound(None, winsound.SND_PURGE)
@@ -2030,12 +2482,15 @@ class ReminderApp:
                 pass
             if self.overlay is not None:
                 self._hide_overlay(self.overlay)
+            if self.tingting_overlay is not None:
+                self._hide_tingting_overlay(self.tingting_overlay)
         else:
             # Resume from a clean transient state so an out-of-combat pause
             # cannot leave a stale loss target / timer behind.
             with self._state_lock:
                 try:
-                    self.tracker.reset()
+                    if self.tracker is not None:
+                        self.tracker.reset()
                     self.refresh_detector.reset()
                     self.dizi_detector.reset_state()
                 except Exception:
@@ -2045,10 +2500,15 @@ class ReminderApp:
                 self.birth_count = 0
                 self.birth_first_t = None
                 self.catalog.engine.reset()
+                snap = self.tingting_tracker.reset()
             self.pause_event.clear()
             self.vars["monitor"].set("运行中")
             self.vars["identity"].set("正在全局搜索")
             self.vars["refresh"].set("观察图案亮度变化")
+            if self.cfg.get("tingting_enabled", False):
+                self._apply_tingting_state(snap)
+            elif hasattr(self, "tingting_status_var"):
+                self.tingting_status_var.set("未启用")
 
     def apply_dizi_quick(self):
         self.cfg["dizi_enabled"] = bool(self.dizi_enabled_var.get())
@@ -2074,6 +2534,443 @@ class ReminderApp:
 
     def setup_dizi(self):
         self.catalog.setup_region('qishu')
+
+    def _is_admin(self) -> bool:
+        if sys.platform != "win32":
+            return True
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+
+    def relaunch_as_admin(self):
+        if sys.platform != "win32":
+            return
+        try:
+            import subprocess
+            if getattr(sys, "frozen", False):
+                exe = sys.executable
+                params = subprocess.list2cmdline(sys.argv[1:])
+                cwd = str(Path(sys.executable).resolve().parent)
+            else:
+                exe = sys.executable
+                script = str(Path(__file__).resolve())
+                params = subprocess.list2cmdline([script, *sys.argv[1:]])
+                cwd = str(Path(__file__).resolve().parent)
+            ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, cwd, 1)
+            if int(ret) <= 32:
+                messagebox.showwarning(
+                    "未获得管理员权限",
+                    "已取消 UAC 授权或提权失败；请右键 start-windows.bat 选择「以管理员身份运行」。",
+                    parent=self.root,
+                )
+                return
+            self.on_close()
+        except Exception as exc:
+            messagebox.showerror("提权重启失败", str(exc), parent=self.root)
+
+    def _tingting_choice_icon_path(self):
+        if TINGTING_CHOICE_ICON_PATH.is_file():
+            return TINGTING_CHOICE_ICON_PATH
+        bundled = ROOT / "assets/icons/tingting_q_choice.png"
+        if bundled.is_file():
+            return bundled
+        return None
+
+    def _tingting_q_roi(self):
+        roi = self.cfg.get("tingting_q_roi")
+        if (isinstance(roi, (list, tuple)) and len(roi) == 4
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in roi)
+                and 14 <= roi[2] - roi[0] <= 2000 and 14 <= roi[3] - roi[1] <= 2000):
+            return tuple(roi)
+        return None
+
+    def _tingting_vision_ready(self) -> bool:
+        return (
+            self._tingting_q_roi() is not None
+            and getattr(self, "tingting_matcher", None) is not None
+            and self.tingting_matcher.ready
+        )
+
+    def _tingting_vision_summary(self) -> str:
+        roi = self._tingting_q_roi()
+        matcher = getattr(self, "tingting_matcher", None)
+        ready = matcher is not None and matcher.ready
+        has_block = matcher is not None and matcher.has_block
+        if roi and ready and has_block:
+            return "✓ 双枪 Q 识别已就绪"
+        if roi and ready:
+            return "✓ 抉择枪 Q 已就绪（可再采格挡枪）"
+        if ready and not roi:
+            return "已导入图标，待框选 Q 槽位"
+        return "未配 Q 图标识别（不区分双枪）"
+
+    def _reload_tingting_matcher(self):
+        if getattr(self, "tingting_matcher", None) is None:
+            self.tingting_matcher = TingtingIconMatcher()
+        self.tingting_matcher.reload(
+            self._tingting_choice_icon_path(), TINGTING_BLOCK_ICON_PATH
+        )
+        with self._tingting_q_lock:
+            self._tingting_q_latest = None
+        self._tingting_live_weapon = None
+
+    def _verify_tingting_choice_spear(self, now: float):
+        """Verify at the instant Q is pressed whether the Q slot shows Choice Spear."""
+        if not self._tingting_vision_ready():
+            return True, None
+        roi = self._tingting_q_roi()
+        with self._tingting_q_lock:
+            prev_cached = self._tingting_q_latest
+        try:
+            rgb = self.capture.grab_rgb(roi)
+            res = self.tingting_matcher.classify(rgb)
+            if res["weapon"] in ("choice", "block"):
+                with self._tingting_q_lock:
+                    self._tingting_q_latest = (now, res)
+            if res["weapon"] == "choice":
+                return True, res
+            if res["weapon"] == "block":
+                return False, res
+        except Exception:
+            res = None
+
+        # Instant grab was occluded or transitional (e.g. cast flash): fall back to fresh <=250ms cache.
+        if prev_cached is not None and (now - prev_cached[0]) <= 0.25 and prev_cached[1].get("weapon") == "choice":
+            return True, prev_cached[1]
+        return False, res
+
+    def setup_tingting_choice_q(self):
+        self.stop_monitor()
+        messagebox.showinfo(
+            "框选并采集抉择枪 Q 图标",
+            "请先在游戏里切到【抉择枪】（确保武学技 Q 图标完整可见）。\n"
+            "点确定后 5 秒冻结截屏，请框住武学技 Q 的整个菱形图标（可稍留边），\n"
+            "程序会自动去除背景与底部键帽并保存槽位。Enter 确认，Esc 取消。",
+            parent=self.root,
+        )
+        if self.overlay is not None:
+            self._hide_overlay(self.overlay)
+        if self.tingting_overlay is not None:
+            self._hide_tingting_overlay(self.tingting_overlay)
+        self.root.iconify()
+        self.root.after(5000, self._capture_tingting_choice_q)
+
+    def _capture_tingting_choice_q(self):
+        try:
+            shot = self.capture.full_screen()
+            self.root.deiconify()
+            ox, oy = shot.info.get("screen_origin", (0, 0))
+
+            def on_select(box):
+                x0, y0, x1, y1 = map(int, box)
+                crop = shot.crop((x0 - ox, y0 - oy, x1 - ox, y1 - oy))
+                rgb = np.asarray(crop.convert("RGB"))
+                try:
+                    save_diamond_template(rgb, TINGTING_CHOICE_ICON_PATH)
+                except Exception as exc:
+                    messagebox.showerror("图标提取失败", str(exc), parent=self.root)
+                    return
+                self.cfg["tingting_q_roi"] = [x0, y0, x1, y1]
+                self._reload_tingting_matcher()
+                save_config(self.cfg)
+                self._update_summary()
+                messagebox.showinfo(
+                    "抉择枪 Q 图标已保存",
+                    "已自动去背并保存抉择枪 Q 图标与槽位。\n"
+                    "建议切到【格挡枪】后再点一次「采集格挡枪 Q（免重框）」，双枪比对更稳。",
+                    parent=self.root,
+                )
+
+            RegionSelector(
+                self.root, shot, "框住抉择枪的武学技 Q 菱形图标",
+                on_select, min_w=20, min_h=20, confirm_on_enter=True,
+            )
+        except Exception as exc:
+            self.root.deiconify()
+            messagebox.showerror("截图失败", str(exc), parent=self.root)
+
+    def capture_tingting_block_q(self):
+        roi = self._tingting_q_roi()
+        if roi is None:
+            messagebox.showinfo(
+                "请先框选 Q 槽位",
+                "请先点「框选并采集抉择枪 Q」确定武学技 Q 槽位位置，再采集格挡枪图标。",
+                parent=self.root,
+            )
+            return
+        self.stop_monitor()
+        messagebox.showinfo(
+            "采集格挡枪 Q 图标",
+            "请切到【格挡枪】（确保武学技 Q 图标可见）。\n"
+            "点确定后 5 秒将直接从已保存的 Q 槽位自动截图提取，无需重新框选。",
+            parent=self.root,
+        )
+        if self.overlay is not None:
+            self._hide_overlay(self.overlay)
+        if self.tingting_overlay is not None:
+            self._hide_tingting_overlay(self.tingting_overlay)
+        self.root.iconify()
+        self.root.after(5000, self._finish_capture_tingting_block_q)
+
+    def _finish_capture_tingting_block_q(self):
+        try:
+            roi = self._tingting_q_roi()
+            if roi is None:
+                raise ValueError("未设置 Q 槽位")
+            rgb = self.capture.grab_rgb(roi)
+            save_diamond_template(rgb, TINGTING_BLOCK_ICON_PATH)
+            self._reload_tingting_matcher()
+            self._update_summary()
+            self.root.deiconify()
+            messagebox.showinfo(
+                "格挡枪 Q 图标已保存",
+                "已启用【抉择枪 vs 格挡枪】双图标比对；格挡枪按 Q 将自动忽略。",
+                parent=self.root,
+            )
+        except Exception as exc:
+            self.root.deiconify()
+            messagebox.showerror("采集失败", str(exc), parent=self.root)
+
+    def import_tingting_choice_icon(self):
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="选择抉择枪武学技 Q 图标截图（支持带背景 PNG / JPG）",
+            filetypes=[("图片文件", "*.png;*.jpg;*.jpeg;*.bmp"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with Image.open(path) as raw:
+                rgb = np.asarray(raw.convert("RGB"))
+            save_diamond_template(rgb, TINGTING_CHOICE_ICON_PATH)
+            self._reload_tingting_matcher()
+            self._update_summary()
+            tip = (
+                "已自动剥离背景与键帽并保存抉择枪 Q 模板。"
+                + ("" if self._tingting_q_roi() else "\n请再点一次「框选并采集抉择枪 Q」确定游戏内 Q 槽位。")
+            )
+            messagebox.showinfo("导入成功", tip, parent=self.root)
+        except Exception as exc:
+            messagebox.showerror("导入失败", str(exc), parent=self.root)
+
+    def clear_tingting_q_vision(self):
+        self.stop_monitor()
+        self.cfg["tingting_q_roi"] = []
+        for path in (TINGTING_CHOICE_ICON_PATH, TINGTING_BLOCK_ICON_PATH):
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
+        self._reload_tingting_matcher()
+        save_config(self.cfg)
+        self._update_summary()
+
+    def apply_tingting_quick(self, event=None):
+        if hasattr(self, "tingting_enabled_var"):
+            self.cfg["tingting_enabled"] = bool(self.tingting_enabled_var.get())
+        if hasattr(self, "tingting_key_var"):
+            key = str(self.tingting_key_var.get() or DEFAULT_TINGTING_KEY)
+            if key not in TINGTING_SKILL_VK:
+                key = DEFAULT_TINGTING_KEY
+                self.tingting_key_var.set(key)
+            self.cfg["tingting_skill_key"] = key
+        if hasattr(self, "tingting_red_key_var"):
+            rkey = str(self.tingting_red_key_var.get() or DEFAULT_TINGTING_RED_KEY)
+            if rkey not in TINGTING_CHOICE_VK:
+                rkey = DEFAULT_TINGTING_RED_KEY
+                self.tingting_red_key_var.set(rkey)
+            self.cfg["tingting_red_key"] = rkey
+        if hasattr(self, "tingting_blue_key_var"):
+            bkey = str(self.tingting_blue_key_var.get() or DEFAULT_TINGTING_BLUE_KEY)
+            if bkey not in TINGTING_CHOICE_VK:
+                bkey = DEFAULT_TINGTING_BLUE_KEY
+                self.tingting_blue_key_var.set(bkey)
+            self.cfg["tingting_blue_key"] = bkey
+        if hasattr(self, "tingting_window_var"):
+            try:
+                self.cfg["tingting_select_window"] = clamp(
+                    float(self.tingting_window_var.get()), 0.5, 15.0
+                )
+            except Exception:
+                pass
+        if hasattr(self, "tingting_cd_var"):
+            try:
+                self.cfg["tingting_cooldown"] = clamp(
+                    float(self.tingting_cd_var.get()), 0.0, 60.0
+                )
+            except Exception:
+                pass
+        self.tingting_tracker.configure(
+            select_window=self.cfg.get("tingting_select_window", DEFAULT_TINGTING_SELECT_WINDOW),
+            cooldown=self.cfg.get("tingting_cooldown", DEFAULT_TINGTING_COOLDOWN),
+        )
+        save_config(self.cfg)
+        self._update_summary()
+        running = self.worker is not None and self.worker.is_alive() and not self.pause_event.is_set()
+        if running:
+            if self.cfg.get("tingting_enabled", False):
+                self._apply_tingting_state(self.tingting_tracker.snapshot(time.monotonic()))
+            elif self.tingting_overlay is not None and not self.tingting_overlay_preview:
+                self._hide_tingting_overlay(self.tingting_overlay)
+                if hasattr(self, "tingting_status_var"):
+                    self.tingting_status_var.set("未启用")
+        elif self.tingting_overlay is not None and self.tingting_overlay_preview:
+            self._render_tingting_overlay(self.tingting_tracker.snapshot(time.monotonic()), preview=True)
+
+    def reset_tingting(self):
+        snap = self.tingting_tracker.reset()
+        running = self.worker is not None and self.worker.is_alive() and not self.pause_event.is_set()
+        if running and self.cfg.get("tingting_enabled", False):
+            self._apply_tingting_state(snap)
+        else:
+            if hasattr(self, "tingting_status_var"):
+                self.tingting_status_var.set("已清空（未记录）")
+            if self.tingting_overlay is not None and self.tingting_overlay_preview:
+                self._render_tingting_overlay(snap, preview=True)
+
+    def toggle_tingting_preview(self):
+        running = self.worker is not None and self.worker.is_alive() and not self.pause_event.is_set()
+        if running and self.cfg.get("tingting_enabled", False):
+            self._apply_tingting_state(self.tingting_tracker.snapshot(time.monotonic()))
+            return
+        if self.tingting_overlay is not None and self.tingting_overlay_preview:
+            self._hide_tingting_overlay(self.tingting_overlay)
+            if hasattr(self, "tingting_status_var"):
+                self.tingting_status_var.set("未记录（按武学技后选红 / 蓝）")
+            return
+        self._ensure_tingting_overlay(self.tingting_tracker.snapshot(time.monotonic()), preview=True)
+
+    def reset_tingting_overlay_position(self):
+        self.cfg["tingting_overlay_position"] = None
+        save_config(self.cfg)
+        if self.tingting_overlay is not None:
+            preview = self.tingting_overlay_preview
+            self._hide_tingting_overlay(self.tingting_overlay)
+            self._ensure_tingting_overlay(self.tingting_tracker.snapshot(time.monotonic()), preview=preview)
+
+    def _tingting_badge(self, state: dict | None, preview: bool = False) -> dict:
+        weapon = None if preview else getattr(self, "_tingting_live_weapon", None)
+        return format_tingting_badge(
+            state,
+            skill_key=self.cfg.get("tingting_skill_key", DEFAULT_TINGTING_KEY),
+            preview=preview,
+            red_key=self.cfg.get("tingting_red_key", DEFAULT_TINGTING_RED_KEY),
+            blue_key=self.cfg.get("tingting_blue_key", DEFAULT_TINGTING_BLUE_KEY),
+            weapon=weapon,
+        )
+
+    def _apply_tingting_state(self, state: dict):
+        badge = self._tingting_badge(state, preview=False)
+        if hasattr(self, "tingting_status_var"):
+            self.tingting_status_var.set(badge["summary"])
+        if self.cfg.get("tingting_enabled", False):
+            self._ensure_tingting_overlay(state, preview=False)
+
+    def _ensure_tingting_overlay(self, state: dict | None = None, preview: bool = False):
+        if self.tingting_overlay is not None:
+            if not preview and self.worker is not None and self.worker.is_alive():
+                self.tingting_overlay_preview = False
+            self._render_tingting_overlay(state, preview=self.tingting_overlay_preview)
+            return
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        self.tingting_overlay = win
+        self.tingting_overlay_preview = preview
+        self.tingting_overlay_drag = None
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        try:
+            win.attributes("-alpha", 0.94)
+        except Exception:
+            pass
+
+        badge = self._tingting_badge(state, preview=preview)
+        border = tk.Frame(win, bg=badge["border"], padx=3, pady=3, cursor="fleur")
+        border.pack(fill="both", expand=True)
+        inner = tk.Frame(border, bg=badge["bg"], padx=18, pady=10, cursor="fleur")
+        inner.pack(fill="both", expand=True)
+        title_lbl = tk.Label(
+            inner, text=badge["title"], cursor="fleur",
+            font=("Microsoft YaHei UI", 22, "bold"),
+            bg=badge["bg"], fg=badge["fg"],
+        )
+        title_lbl.pack()
+        self._tingting_overlay_parts = (border, inner, title_lbl)
+
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
+        x, y = (sw - ww) // 2, max(120, sh // 5 + 95)
+        position = self.cfg.get("tingting_overlay_position")
+        if (isinstance(position, (list, tuple)) and len(position) == 2
+                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in position)):
+            x, y = map(int, position)
+        self._position_overlay(win, x, y)
+        self._protect_overlay(win)
+        win.deiconify()
+        for widget in (win, border, inner, title_lbl):
+            widget.bind("<ButtonPress-1>", lambda event: self._start_tingting_drag(event, win))
+            widget.bind("<B1-Motion>", lambda event: self._move_tingting_drag(event, win))
+            widget.bind("<ButtonRelease-1>", lambda event: self._end_tingting_drag(event, win))
+        if hasattr(self, "tingting_status_var"):
+            self.tingting_status_var.set(badge["summary"])
+
+    def _render_tingting_overlay(self, state: dict | None, preview: bool = False):
+        if self.tingting_overlay is None or self._tingting_overlay_parts is None:
+            return
+        badge = self._tingting_badge(state, preview=preview)
+        border, inner, title_lbl = self._tingting_overlay_parts
+        try:
+            border.configure(bg=badge["border"])
+            inner.configure(bg=badge["bg"])
+            title_lbl.configure(text=badge["title"], bg=badge["bg"], fg=badge["fg"])
+        except tk.TclError:
+            pass
+        if hasattr(self, "tingting_status_var"):
+            self.tingting_status_var.set(badge["summary"])
+
+    def _start_tingting_drag(self, event, win):
+        if self.tingting_overlay is not win:
+            return
+        self.tingting_overlay_drag = (event.x_root - win.winfo_x(), event.y_root - win.winfo_y())
+
+    def _move_tingting_drag(self, event, win):
+        if self.tingting_overlay is win and self.tingting_overlay_drag is not None:
+            dx, dy = self.tingting_overlay_drag
+            self._position_overlay(win, event.x_root - dx, event.y_root - dy)
+
+    def _end_tingting_drag(self, event, win):
+        if self.tingting_overlay is not win or self.tingting_overlay_drag is None:
+            return
+        self._move_tingting_drag(event, win)
+        win.update_idletasks()
+        self.tingting_overlay_drag = None
+        self.cfg["tingting_overlay_position"] = [win.winfo_x(), win.winfo_y()]
+        save_config(self.cfg)
+
+    def _hide_tingting_overlay(self, win=None):
+        if win is None:
+            win = self.tingting_overlay
+        if win is None:
+            return
+        if self.tingting_overlay is win:
+            self.tingting_overlay = None
+            self.tingting_overlay_preview = False
+            self.tingting_overlay_drag = None
+            self._tingting_overlay_parts = None
+        try:
+            win.destroy()
+        except tk.TclError:
+            pass
+
+    def _refresh_tingting_overlay_capture(self):
+        if self.tingting_overlay is None:
+            return
+        preview = self.tingting_overlay_preview
+        self._hide_tingting_overlay(self.tingting_overlay)
+        self._ensure_tingting_overlay(self.tingting_tracker.snapshot(time.monotonic()), preview=preview)
 
     def _reminder_text(self, kind, seconds):
         return format_reminder(self.cfg.get(kind+"_text", "{%s} {%d}"), seconds,
@@ -2109,6 +3006,7 @@ class ReminderApp:
             self.cfg["dizi_cooldown_seconds"] = duration
             self.cfg["dizi_icon_timer"] = "cooldown"
             save_config(self.cfg)
+            self._refresh_tingting_overlay_capture()
             return True
         def preview():
             if save():
@@ -2332,6 +3230,36 @@ class ReminderApp:
             self.dizi_repeat_text.configure(
                 text=f"{float(self.cfg.get('dizi_repeat_interval',25.0)):.0f} 秒"
             )
+        if hasattr(self, "tingting_enabled_var"):
+            self.tingting_enabled_var.set(bool(self.cfg.get("tingting_enabled", False)))
+        if hasattr(self, "tingting_key_var"):
+            tt_key = str(self.cfg.get("tingting_skill_key", DEFAULT_TINGTING_KEY))
+            if tt_key not in TINGTING_SKILL_VK:
+                tt_key = DEFAULT_TINGTING_KEY
+            self.tingting_key_var.set(tt_key)
+        if hasattr(self, "tingting_red_key_var"):
+            tt_red = str(self.cfg.get("tingting_red_key", DEFAULT_TINGTING_RED_KEY))
+            if tt_red not in TINGTING_CHOICE_VK:
+                tt_red = DEFAULT_TINGTING_RED_KEY
+            self.tingting_red_key_var.set(tt_red)
+        if hasattr(self, "tingting_blue_key_var"):
+            tt_blue = str(self.cfg.get("tingting_blue_key", DEFAULT_TINGTING_BLUE_KEY))
+            if tt_blue not in TINGTING_CHOICE_VK:
+                tt_blue = DEFAULT_TINGTING_BLUE_KEY
+            self.tingting_blue_key_var.set(tt_blue)
+        if hasattr(self, "tingting_window_var"):
+            self.tingting_window_var.set(
+                float(self.cfg.get("tingting_select_window", DEFAULT_TINGTING_SELECT_WINDOW))
+            )
+        if hasattr(self, "tingting_cd_var"):
+            self.tingting_cd_var.set(
+                float(self.cfg.get("tingting_cooldown", DEFAULT_TINGTING_COOLDOWN))
+            )
+        self.tingting_tracker.configure(
+            select_window=self.cfg.get("tingting_select_window", DEFAULT_TINGTING_SELECT_WINDOW),
+            cooldown=self.cfg.get("tingting_cooldown", DEFAULT_TINGTING_COOLDOWN),
+        )
+        self._reload_tingting_matcher()
         self._update_summary()
         if was_running:
             self.start_monitor()
@@ -2374,8 +3302,10 @@ class ReminderApp:
     def start_monitor(self):
         self.apply_quick()
         self.apply_dizi_quick()
+        self.apply_tingting_quick()
+        tingting_enabled = bool(self.cfg.get("tingting_enabled", False))
         try:
-            self.catalog.validate_start()
+            self.catalog.validate_start(allow_empty=tingting_enabled)
         except ValueError as exc:
             messagebox.showerror("监控列表", str(exc), parent=self.root)
             return
@@ -2394,13 +3324,16 @@ class ReminderApp:
             )
             return
 
-        try:
-            self.tracker = LossTracker(self.cfg)
+        if self.cfg.get("loss_enabled", True):
+            try:
+                self.tracker = LossTracker(self.cfg)
+                self.refresh_detector = RefreshDetector(self.cfg)
+            except Exception as e:
+                messagebox.showerror("初始化失败", f"请确认下载了完整仓库；使用原图模式时「模板与遮罩」三项应全部留空。\n{e}", parent=self.root)
+                return
+            self.template_error = ""
+        else:
             self.refresh_detector = RefreshDetector(self.cfg)
-        except Exception as e:
-            messagebox.showerror("初始化失败", f"请确认下载了完整仓库；使用原图模式时「模板与遮罩」三项应全部留空。\n{e}", parent=self.root)
-            return
-        self.template_error = ""
         self._update_summary()
 
         self.stop_event.clear()
@@ -2412,6 +3345,7 @@ class ReminderApp:
         self.birth_first_t = None
         self.dizi_detector = DiziDetector(self.cfg)
         self.dizi_detector.reset_state()
+        snap = self.tingting_tracker.reset()
         self.monitor_started = time.monotonic()
         self.worker = threading.Thread(target=self.monitor_loop, daemon=True)
         self.worker.start()
@@ -2420,6 +3354,10 @@ class ReminderApp:
         if not self.catalog.engine.region("qishu"):
             self.vars["dizi"].set("未设置共享奇术区")
             self.vars["dizi_repeat"].set("-")
+        if tingting_enabled:
+            self._apply_tingting_state(snap)
+        elif self.tingting_overlay is not None and not self.tingting_overlay_preview:
+            self._hide_tingting_overlay(self.tingting_overlay)
 
     def stop_monitor(self):
         self.stop_event.set()
@@ -2430,8 +3368,16 @@ class ReminderApp:
         self.start_btn.configure(text="开始监测")
         self.vars["monitor"].set("已停止")
         self.catalog.engine.reset()
+        self.tingting_tracker.reset()
+        self._tingting_live_weapon = None
+        if hasattr(self, "tingting_vision_var"):
+            self.tingting_vision_var.set(self._tingting_vision_summary())
+        if hasattr(self, "tingting_status_var"):
+            self.tingting_status_var.set("未记录（按武学技后左键红 / 右键蓝）")
         if self.overlay is not None and not self.overlay_preview:
             self._hide_overlay(self.overlay)
+        if self.tingting_overlay is not None and not self.tingting_overlay_preview:
+            self._hide_tingting_overlay(self.tingting_overlay)
 
     def manual_axis(self):
         self.axis_start = time.monotonic()
@@ -2447,6 +3393,7 @@ class ReminderApp:
         self.axis_warned = False
         self.birth_count = 0
         self.birth_first_t = None
+        self.reset_tingting()
         self.messages.put({"type": "event", "text": "理论时间轴已清空"})
 
     def _play_catalog_audio(self):
@@ -2730,6 +3677,9 @@ class ReminderApp:
     def monitor_loop(self):
         next_global = 0.0
         next_track = 0.0
+        next_tt_q = 0.0
+        last_tt_weapon = None
+        last_tt_ui = 0.0
         last_ui = 0.0
 
         try:
@@ -2747,6 +3697,19 @@ class ReminderApp:
                     extra = self.catalog.engine.sample(self.capture, time.monotonic(), CaptureOccluded)
                     if extra is not None:
                         self.messages.put({"type": "catalog_status", "results": extra})
+                    if self.cfg.get("tingting_enabled", False) and self._tingting_vision_ready() and now >= next_tt_q:
+                        next_tt_q = now + 0.05
+                        try:
+                            q_rgb = self.capture.grab_rgb(self._tingting_q_roi())
+                            q_res = self.tingting_matcher.classify(q_rgb)
+                            with self._tingting_q_lock:
+                                self._tingting_q_latest = (now, q_res)
+                            if q_res["weapon"] != last_tt_weapon or now - last_tt_ui >= 0.5:
+                                last_tt_weapon = q_res["weapon"]
+                                last_tt_ui = now
+                                self.messages.put({"type": "tingting_weapon", "result": q_res})
+                        except CaptureOccluded:
+                            pass
                     if not self.cfg.get("loss_enabled", True):
                         time.sleep(.01)
                         continue
@@ -2853,8 +3816,36 @@ class ReminderApp:
                 # Paused means fully quiet: discard stale status/events that were
                 # already queued immediately before the hotkey was pressed.
                 if self.pause_event.is_set() and kind in (
-                    "status", "event", "reminder", "dizi_status", "dizi_reminder", "capture_blocked", "catalog_status"
+                    "status", "event", "reminder", "dizi_status", "dizi_reminder", "capture_blocked", "catalog_status", "tingting_state", "tingting_weapon"
                 ):
+                    continue
+
+                if kind == "tingting_state":
+                    if self.worker and self.worker.is_alive() and self.cfg.get("tingting_enabled", False):
+                        self._apply_tingting_state(msg.get("state") or {})
+                    continue
+
+                if kind == "tingting_weapon":
+                    if self.worker and self.worker.is_alive():
+                        res = msg.get("result") or {}
+                        weapon = res.get("weapon")
+                        cs = float(res.get("choice_score") or 0.0)
+                        bs = res.get("block_score")
+                        if weapon == "choice":
+                            text = f"当前：抉择枪（抉择 {cs:.2f}" + (f" / 格挡 {float(bs):.2f}）" if bs is not None else "）")
+                        elif weapon == "block":
+                            text = f"当前：格挡枪（格挡 {float(bs):.2f} / 抉择 {cs:.2f}）" if bs is not None else f"当前：格挡枪 / 非抉择（抉择 {cs:.2f}）"
+                        else:
+                            text = f"当前：未识别（抉择 {cs:.2f}" + (f" / 格挡 {float(bs):.2f}）" if bs is not None else "）")
+                        if hasattr(self, "tingting_vision_var"):
+                            self.tingting_vision_var.set(text)
+                        new_weapon = weapon if weapon in ("choice", "block") else None
+                        if new_weapon != getattr(self, "_tingting_live_weapon", None):
+                            self._tingting_live_weapon = new_weapon
+                            if self.cfg.get("tingting_enabled", False) and not self.tingting_overlay_preview:
+                                self._render_tingting_overlay(
+                                    self.tingting_tracker.snapshot(time.monotonic()), preview=False
+                                )
                     continue
 
                 if kind == "catalog_status":
@@ -2971,6 +3962,8 @@ class ReminderApp:
     def on_close(self):
         self.hotkey_stop_event.set()
         self.stop_monitor()
+        if self.tingting_overlay is not None:
+            self._hide_tingting_overlay(self.tingting_overlay)
         if self.hotkey_thread and self.hotkey_thread.is_alive():
             self.hotkey_thread.join(timeout=0.3)
         if self.icon_timer is not None:

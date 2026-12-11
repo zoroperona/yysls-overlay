@@ -34,6 +34,7 @@ def release_files(root=ROOT):
         'buff_reminder_v2_dizi_hotkey.py', 'reminder_assets.py',
         'reminder_capture.py', 'reminder_presentation.py', 'reminder_timing.py',
         'reminder_catalog.py', 'reminder_catalog_ui.py',
+        'reminder_tingting.py', 'reminder_tingting_vision.py',
     ]
     files = sorted(set(exe_asset_files(root) + code_and_launcher))
     for name in files:

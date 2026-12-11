@@ -33,6 +33,8 @@ class ReleasePackageTest(unittest.TestCase):
                 self.assertEqual(names, set(release_files(root)))
                 self.assertIn('LICENSE', names)
                 self.assertIn('SECURITY.md', names)
+                self.assertIn('reminder_tingting.py', names)
+                self.assertIn('reminder_tingting_vision.py', names)
                 self.assertTrue({s.icon for s in load_catalog(root)} <= names)
                 self.assertFalse(any('private' in n or 'personal' in n or 'screenshots' in n for n in names))
                 self.assertNotIn('config.json', names)

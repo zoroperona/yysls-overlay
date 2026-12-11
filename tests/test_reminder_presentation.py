@@ -90,6 +90,12 @@ class PresentationTest(unittest.TestCase):
         from types import SimpleNamespace
         selector = SimpleNamespace(source_size=(3840,1080), display_size=(1920,1080), screen_origin=(-1920,0))
         self.assertEqual(app.RegionSelector.screen_box(selector, (100,100,200,200)), [-1720,100,-1520,200])
+        # Ultrawide 1:1 virtual desktop with negative top origin (e.g. 5120x1440 + 1440x2560 vertical).
+        ultrawide = SimpleNamespace(source_size=(6560,2560), display_size=(6560,2560), display_offset=(0,0), screen_origin=(0,-543))
+        self.assertEqual(app.RegionSelector.screen_box(ultrawide, (4500,1600,4580,1680)), [4500,1057,4580,1137])
+        # Letterboxed fallback maps display_offset back cleanly without aspect distortion.
+        letterbox = SimpleNamespace(source_size=(6560,2560), display_size=(3280,1280), display_offset=(920,80), screen_origin=(0,-543))
+        self.assertEqual(app.RegionSelector.screen_box(letterbox, (920+100, 80+200, 920+200, 80+300)), [200,-143,400,57])
 
     def test_default_wavs_have_audio(self):
         for kind in ('loss','dizi'):
