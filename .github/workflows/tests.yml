@@ -5,8 +5,6 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    env:
-      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,8 +15,33 @@ jobs:
       - name: Verify runtime dependencies
         run: python -c "import cv2, numpy, PIL, mss, tkinter; import buff_reminder_v2_dizi_hotkey"
       - run: python -m unittest discover -s tests -p "test_*.py" -v
-      - run: python scripts/build_release.py
+      - run: python scripts/build_release.py --output dist/yysls-overlay-source.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: yysls-overlay
-          path: dist/yysls-overlay.zip
+          name: yysls-overlay-source
+          path: dist/yysls-overlay-source.zip
+
+  build-exe:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-exe.txt
+      - run: python -m pip install -r requirements-exe.txt
+      - name: Build Windows --onedir EXE bundle
+        run: python scripts/build_exe.py --output dist/yysls-overlay-win64-exe.zip
+      - name: Build source bundle and SHA256SUMS
+        run: |
+          python scripts/build_release.py --output dist/yysls-overlay-source.zip
+          python -c "from pathlib import Path; from scripts.build_release import write_checksums; write_checksums([Path('dist/yysls-overlay-win64-exe.zip'), Path('dist/yysls-overlay-source.zip')], Path('dist/SHA256SUMS.txt'))"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yysls-overlay-win64-exe
+          path: |
+            dist/yysls-overlay-win64-exe.zip
+            dist/yysls-overlay-source.zip
+            dist/SHA256SUMS.txt
