@@ -53,7 +53,7 @@ def resource_dir() -> Path:
             return exe_dir
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
-            return Path(meipass)
+            return Path(meipass).resolve()
         return exe_dir
     return Path(__file__).resolve().parent
 
